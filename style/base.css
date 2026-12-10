@@ -1,0 +1,123 @@
+.rsibox-sidebar {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--jp-layout-color1, #ffffff);
+  color: var(--jp-ui-font-color1, #212121);
+  font-family: var(--jp-ui-font-family, sans-serif);
+  font-size: var(--jp-ui-font-size1, 13px);
+}
+
+.rsibox-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--jp-border-color2, #e0e0e0);
+  gap: 8px;
+}
+
+.rsibox-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rsibox-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.rsibox-btn {
+  padding: 4px 8px;
+  border: 1px solid var(--jp-border-color1, #bdbdbd);
+  border-radius: 3px;
+  background: var(--jp-layout-color2, #f5f5f5);
+  color: var(--jp-ui-font-color1, #212121);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.rsibox-btn-primary {
+  background: var(--jp-brand-color1, #1976d2);
+  border-color: var(--jp-brand-color1, #1976d2);
+  color: #ffffff;
+}
+
+.rsibox-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.rsibox-status {
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--jp-ui-font-color2, #616161);
+  border-bottom: 1px solid var(--jp-border-color2, #e0e0e0);
+}
+
+.rsibox-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rsibox-card {
+  border: 1px solid var(--jp-border-color2, #e0e0e0);
+  border-radius: 4px;
+  padding: 8px 10px;
+  background: var(--jp-layout-color1, #ffffff);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rsibox-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rsibox-card-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rsibox-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rsibox-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-size: 11px;
+  background: var(--jp-layout-color2, #eeeeee);
+  color: var(--jp-ui-font-color1, #212121);
+}
+
+.rsibox-badge-region {
+  background: var(--jp-accent-color3, #e3f2fd);
+  color: var(--jp-brand-color0, #0d47a1);
+}
+
+.rsibox-badge-running {
+  background: #e8f5e9;
+  color: #1b5e20;
+}
+
+.rsibox-card-meta {
+  font-size: 11px;
+  color: var(--jp-ui-font-color2, #616161);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}

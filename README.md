@@ -1,0 +1,102 @@
+# rsibox-jupyter
+
+Official Jupyter ecosystem extension (`KernelProvisionerBase` + Jupyter Server v2 + JupyterLab 4) for [RSIBox](https://github.com/BakeLab/inf_breadboard) GPU sandboxes.
+
+Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or `papermill` directly against remote RSIBox GPU sandboxes over **a single multiplexed authenticated WebSocket** (`wss://<tunnel_host>/api/kernels/{id}/channels`) — with zero browser redirects, zero hardcoded domains, and automatic kernelspec discovery.
+
+## Features
+
+- **Zero registration required**: Installing `rsibox-jupyter` automatically registers:
+  - `rsibox-provisioner` (`jupyter_client.kernel_provisioners` entry point)
+  - `RSIBox GPU (Python 3)` and `RSIBox CPU (Python 3)` kernelspecs
+  - `rsibox_jupyter` Jupyter Server v2 extension (`/rsibox/*`)
+- **Single-WebSocket local ZMQ bridge**: Bridges 5 local loopback ZMQ sockets (`shell`, `iopub`, `stdin`, `control`, `hb`) to 1 authenticated remote `wss://` channel using `v1.kernel.websocket.jupyter.org` binary framing (with automatic JSON fallback), `30s` WebSocket keepalive pings, local heartbeat responses, and exponential-backoff auto-reconnect across Wi-Fi blips or laptop sleep without dropping GPU VRAM.
+- **Inherits `rsibox` CLI configuration**: Automatically respects your `rsibox` CLI login, active project, unified virtual domain, and optional `region` metadata. Secret tokens are sent strictly via `Authorization: token <token>` headers and redacted from errors and logs.
+- **Safe sandbox lifecycle**: Shutting down a kernel only terminates the remote kernel (`DELETE /api/kernels/{id}`) and leaves your sandbox and files intact unless `auto_stop_on_shutdown=True` is explicitly configured.
+- **Universal fallback**: Includes `python -m rsibox_jupyter.launcher -f {connection_file}` for frontends that invoke `kernel.json` `argv` directly.
+- **IPython magics**: `%rsibox_push`, `%rsibox_pull`, and `%rsibox_gpu` backed by `rsibox box upload` / `download` / `gpu`.
+
+## Requirements
+
+- Python **3.11+** (works across Python 3.11 / 3.12 / 3.13 / 3.14 `conda` and `venv` Jupyter installations)
+- Standalone [`rsibox`](https://github.com/BakeLab/inf_breadboard) CLI binary v1.4.0+ on `PATH` and logged in (`rsibox login` and `rsibox project use <slug>`)
+
+## Installation
+
+```bash
+pip install rsibox-jupyter
+```
+
+Or with `uv`:
+
+```bash
+uv pip install rsibox-jupyter
+```
+
+Verify that Jupyter discovered the kernelspecs and server extension:
+
+```bash
+jupyter kernelspec list
+jupyter server extension list
+```
+
+## Quickstart
+
+### JupyterLab 4 / Notebook 7+
+
+```bash
+jupyter lab
+```
+
+Select **RSIBox GPU (Python 3)** or **RSIBox CPU (Python 3)** from the Launcher, or open the **RSIBox** sidebar panel to attach to an existing sandbox or launch a new GPU sandbox.
+
+### Headless execution (`nbconvert` / `papermill`)
+
+```bash
+jupyter nbconvert --to notebook --execute train.ipynb \
+  --ExecutePreprocessor.kernel_name=rsibox-gpu
+```
+
+```bash
+papermill train.ipynb train-out.ipynb -k rsibox-gpu
+```
+
+### Attaching to an existing sandbox
+
+Set `RSIBOX_JUPYTER_BOX_ID=<box_id>` (or configure `RSIBoxKernelProvisioner.box_id`) before launching a kernel:
+
+```bash
+RSIBOX_JUPYTER_BOX_ID=sbx_01j... jupyter console --kernel rsibox-gpu
+```
+
+### IPython Magics
+
+```python
+%load_ext rsibox_jupyter.magics
+
+%rsibox_push ./dataset.parquet /root/workspace/dataset.parquet
+%rsibox_pull /root/workspace/checkpoint.pt ./checkpoint.pt
+%rsibox_gpu
+```
+
+## Development
+
+```bash
+uv venv --python 3.14 .venv
+uv pip install --python .venv/bin/python -e ".[dev]"
+.venv/bin/pytest
+ruff check --target-version py311 .
+ruff format --check .
+```
+
+To build the optional JupyterLab 4 frontend bundle:
+
+```bash
+npm install
+npm run build:prod
+uv build
+```
+
+## License
+
+Apache-2.0

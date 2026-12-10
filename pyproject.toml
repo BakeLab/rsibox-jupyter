@@ -1,0 +1,123 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rsibox-jupyter"
+version = "0.1.0"
+description = "Official Jupyter ecosystem extension (KernelProvisionerBase + JupyterLab 4) for RSIBox GPU sandboxes"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [
+    { name = "BakeLab", email = "eng@bakelab.ai" },
+]
+keywords = [
+    "jupyter",
+    "jupyterlab",
+    "jupyterlab-extension",
+    "kernel-provisioner",
+    "gpu",
+    "sandbox",
+    "rsibox",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Jupyter",
+    "Framework :: Jupyter :: JupyterLab",
+    "Framework :: Jupyter :: JupyterLab :: 4",
+    "Framework :: Jupyter :: JupyterLab :: Extensions",
+    "Framework :: Jupyter :: JupyterLab :: Extensions :: Prebuilt",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "httpx>=0.27.0",
+    "jupyter-client>=8.6.0",
+    "jupyter-server>=2.14.0,<3",
+    "pyzmq>=26.0.0",
+    "traitlets>=5.14.0",
+    "websockets>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2.2",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.15.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/BakeLab/rsibox-jupyter"
+Repository = "https://github.com/BakeLab/rsibox-jupyter"
+Issues = "https://github.com/BakeLab/rsibox-jupyter/issues"
+
+[project.entry-points."jupyter_client.kernel_provisioners"]
+rsibox-provisioner = "rsibox_jupyter.provisioner:RSIBoxKernelProvisioner"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/rsibox_jupyter",
+    "/jupyter-config",
+    "/kernelspecs",
+    "/src",
+    "/style",
+    "/tests",
+    "/hatch_build.py",
+    "/install.json",
+    "/package.json",
+    "/tsconfig.json",
+    "/LICENSE",
+    "/README.md",
+]
+exclude = [
+    "/.github",
+    "/node_modules",
+    "/lib",
+    "/dist",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["rsibox_jupyter"]
+
+[tool.hatch.build.targets.wheel.shared-data]
+"jupyter-config/server-config/rsibox_jupyter.json" = "etc/jupyter/jupyter_server_config.d/rsibox_jupyter.json"
+"kernelspecs/rsibox-gpu" = "share/jupyter/kernels/rsibox-gpu"
+"kernelspecs/rsibox-cpu" = "share/jupyter/kernels/rsibox-cpu"
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "ASYNC",
+    "RUF",
+]
+ignore = [
+    "E501",
+]

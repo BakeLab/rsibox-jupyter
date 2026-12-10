@@ -1,0 +1,28 @@
+{
+  "argv": [
+    "python",
+    "-m",
+    "rsibox_jupyter.launcher",
+    "-f",
+    "{connection_file}"
+  ],
+  "display_name": "RSIBox GPU (Python 3)",
+  "language": "python",
+  "interrupt_mode": "signal",
+  "env": {
+    "RSIBOX_JUPYTER_ACCELERATOR": "class=cuda:1"
+  },
+  "metadata": {
+    "debugger": false,
+    "kernel_provisioner": {
+      "provisioner_name": "rsibox-provisioner",
+      "config": {
+        "accelerator": "class=cuda:1",
+        "cores": 4,
+        "memory": "16GiB",
+        "disk": "100GiB",
+        "box_name": "jupyter-gpu"
+      }
+    }
+  }
+}
