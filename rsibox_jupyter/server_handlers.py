@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import tornado.web
+from jupyter_client.kernelspec import KernelSpecManager
 from jupyter_server.base.handlers import APIHandler
 from jupyter_server.utils import url_path_join
 
@@ -86,6 +90,32 @@ class ConnectHandler(_RSIBoxBaseHandler):
     returned in HTTP responses to the browser.
     """
 
+    def _install_box_kernel(self, conn: JupyterConnectionInfo) -> str:
+        """Persist a token-free kernelspec so notebooks reopen on the selected box."""
+        manager: KernelSpecManager = self.settings["kernel_spec_manager"]
+        spec = manager.get_kernel_spec("rsibox-cpu").to_dict()
+        config: dict[str, Any] = {
+            "box_id": conn.box_id,
+            "port": conn.port,
+            "workspace": conn.workspace,
+        }
+        cli = self.get_cli()
+        if cli.project:
+            config["project"] = cli.project
+        if cli.base_url:
+            config["base_url"] = cli.base_url
+        identity = json.dumps(config, sort_keys=True).encode("utf-8")
+        kernel_name = f"rsibox-box-{hashlib.sha256(identity).hexdigest()}"
+        spec["display_name"] = f"RSIBox ({conn.box_id})"
+        spec["metadata"]["kernel_provisioner"] = {
+            "provisioner_name": "rsibox-provisioner",
+            "config": config,
+        }
+        with tempfile.TemporaryDirectory(prefix="rsibox-kernel-") as source:
+            Path(source, "kernel.json").write_text(json.dumps(spec), encoding="utf-8")
+            manager.install_kernel_spec(source, kernel_name=kernel_name, user=True)
+        return kernel_name
+
     @tornado.web.authenticated
     async def post(self) -> None:
         payload = self._read_json_body()
@@ -127,7 +157,9 @@ class ConnectHandler(_RSIBoxBaseHandler):
             "rsibox_connections", {}
         )
         connections[conn.box_id] = conn
-        _ = self.finish(json.dumps(conn.to_public_dict()))
+        response = conn.to_public_dict()
+        response["kernel_name"] = self._install_box_kernel(conn)
+        _ = self.finish(json.dumps(response))
 
 
 class UploadHandler(_RSIBoxBaseHandler):
