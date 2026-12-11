@@ -21,6 +21,7 @@ interface IBoxesResponse {
 
 interface IConnectResponse {
   box_id: string;
+  kernel_name: string;
   region?: string;
 }
 
@@ -76,10 +77,15 @@ function parseBoxesResponse(data: unknown): IBoxesResponse {
 
 function parseConnectResponse(data: unknown): IConnectResponse {
   const boxId = isObject(data) ? optString(data, 'box_id') : undefined;
-  if (!isObject(data) || boxId === undefined) {
+  const kernelName = isObject(data) ? optString(data, 'kernel_name') : undefined;
+  if (!isObject(data) || boxId === undefined || kernelName === undefined) {
     throw new Error('Unexpected response from /rsibox/connect');
   }
-  return { box_id: boxId, region: optString(data, 'region') };
+  return {
+    box_id: boxId,
+    kernel_name: kernelName,
+    region: optString(data, 'region')
+  };
 }
 
 type StatusTone = 'idle' | 'attached' | 'busy' | 'error';
@@ -328,8 +334,9 @@ class RSIBoxSidebarWidget extends Widget {
       }
       this.updateIdleStatus();
       if (this.app.commands.hasCommand('notebook:create-new')) {
+        await this.app.serviceManager.kernelspecs.refreshSpecs();
         await this.app.commands.execute('notebook:create-new', {
-          kernelName: accelerator ? 'rsibox-gpu' : 'rsibox-cpu'
+          kernelName: res.kernel_name
         });
       }
       await this.refresh();

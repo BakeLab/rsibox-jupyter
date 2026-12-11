@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 import tornado.httpserver
 import tornado.netutil
 import tornado.web
+from jupyter_client.kernelspec import KernelSpecManager
+from jupyter_client.provisioning.factory import KernelProvisionerFactory
 from jupyter_server.auth.identity import IdentityProvider, User
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
@@ -22,7 +25,21 @@ from rsibox_jupyter.cli import (
     RSIBoxCLIError,
     TunnelInfo,
 )
+from rsibox_jupyter.provisioner import RSIBoxKernelProvisioner
 from rsibox_jupyter.server_handlers import setup_handlers
+
+
+@pytest.fixture
+def kernel_spec_manager(tmp_path: Path) -> KernelSpecManager:
+    manager = KernelSpecManager(
+        kernel_dirs=[str(tmp_path)], user_kernel_dir=str(tmp_path),
+        ensure_native_kernel=False,
+    )
+    manager.install_kernel_spec(
+        str(Path(__file__).parents[1] / "kernelspecs" / "rsibox-cpu"),
+        kernel_name="rsibox-cpu", user=True,
+    )
+    return manager
 
 
 class _StubIdentityProvider(IdentityProvider):
@@ -101,7 +118,9 @@ class _FakeCLI(RSIBoxCLI):
 
 
 @pytest.mark.asyncio
-async def test_server_handlers_end_to_end() -> None:
+async def test_server_handlers_end_to_end(
+    kernel_spec_manager: KernelSpecManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cli = _FakeCLI()
     web_app = tornado.web.Application(
         base_url="/",
@@ -109,6 +128,7 @@ async def test_server_handlers_end_to_end() -> None:
         disable_check_xsrf=True,
         identity_provider=_StubIdentityProvider(),
         allow_remote_access=True,
+        kernel_spec_manager=kernel_spec_manager,
     )
     setup_handlers(web_app, cli=cli)
 
@@ -152,6 +172,37 @@ async def test_server_handlers_end_to_end() -> None:
         assert cli.secret not in res.body.decode("utf-8")
         # Token is retained server-side only.
         assert web_app.settings["rsibox_connections"]["sbx_new_1"].token == cli.secret
+
+        # A second attach must not overwrite the first notebook's target.
+        res = await client.fetch(
+            HTTPRequest(
+                f"{base}/rsibox/connect", method="POST",
+                body=json.dumps({"box_id": "sbx_gpu_1"}),
+                headers={"Content-Type": "application/json"},
+            )
+        )
+        attached_payload = json.loads(res.body.decode("utf-8"))
+        assert attached_payload["kernel_name"] != conn_payload["kernel_name"]
+        monkeypatch.setenv("RSIBOX_JUPYTER_BOX_ID", "unrelated-default-box")
+
+        async def remote_kernel(conn: JupyterConnectionInfo) -> tuple[str, bool]:
+            return "remote-kernel", True
+
+        for payload in (conn_payload, attached_payload):
+            spec = kernel_spec_manager.get_kernel_spec(payload["kernel_name"])
+            assert cli.secret not in json.dumps(spec.to_dict())
+            provisioner = KernelProvisionerFactory.instance().create_provisioner_instance(
+                "local-kernel", spec, None,
+            )
+            assert isinstance(provisioner, RSIBoxKernelProvisioner)
+            monkeypatch.setattr(provisioner, "_get_cli", lambda: cli)
+            monkeypatch.setattr(provisioner, "_ensure_remote_kernel", remote_kernel)
+            await provisioner.pre_launch()
+            assert cli.calls[-1][1][0] == payload["box_id"]
+
+        # Only the initial + GPU Box request creates a sandbox.
+        starts = [call for call in cli.calls if call[0] == "start_jupyter"]
+        assert sum(call[1][0] is None for call in starts) == 1
 
         # POST /rsibox/upload
         res = await client.fetch(
@@ -208,7 +259,9 @@ async def test_server_handlers_end_to_end() -> None:
 
 
 @pytest.mark.asyncio
-async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode() -> None:
+async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
+    kernel_spec_manager: KernelSpecManager,
+) -> None:
     cli = _FakeCLI()
     web_app = tornado.web.Application(
         base_url="/",
@@ -216,6 +269,7 @@ async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode() -> N
         disable_check_xsrf=True,
         identity_provider=_StubIdentityProvider(),
         allow_remote_access=True,
+        kernel_spec_manager=kernel_spec_manager,
     )
     setup_handlers(web_app, cli=cli)
 
