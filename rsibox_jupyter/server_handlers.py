@@ -75,7 +75,7 @@ class _RSIBoxBaseHandler(APIHandler):
 
     def _write_json_error(self, status: int, message: str) -> None:
         self.set_status(status)
-        self.finish(json.dumps({"error": redact_secrets(message)}))
+        _ = self.finish(json.dumps({"error": redact_secrets(message)}))
 
     def _write_cli_error(self, exc: RSIBoxCLIError) -> None:
         self._write_json_error(502, str(exc))
@@ -147,7 +147,7 @@ class BoxesHandler(_RSIBoxBaseHandler):
             set_attached_box(None)
             attached = None
 
-        self.finish(
+        _ = self.finish(
             json.dumps({"boxes": [box.to_dict() for box in boxes], "attached_box_id": attached})
         )
 
@@ -163,7 +163,7 @@ class OffersHandler(_RSIBoxBaseHandler):
             self._write_cli_error(exc)
             return
 
-        self.finish(json.dumps({"offers": [offer.to_dict() for offer in offers]}))
+        _ = self.finish(json.dumps({"offers": [offer.to_dict() for offer in offers]}))
 
 
 class ConnectHandler(_RSIBoxBaseHandler):
@@ -221,7 +221,7 @@ class ConnectHandler(_RSIBoxBaseHandler):
         )
         connections[conn.box_id] = conn
         set_attached_box(conn.box_id)
-        self.finish(json.dumps(conn.to_public_dict()))
+        _ = self.finish(json.dumps(conn.to_public_dict()))
 
 
 class UploadHandler(_RSIBoxBaseHandler):
@@ -249,7 +249,7 @@ class UploadHandler(_RSIBoxBaseHandler):
             self._write_cli_error(exc)
             return
 
-        self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
+        _ = self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
 
 
 class DownloadHandler(_RSIBoxBaseHandler):
@@ -284,7 +284,7 @@ class DownloadHandler(_RSIBoxBaseHandler):
             self._write_cli_error(exc)
             return
 
-        self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
+        _ = self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
 
 
 def setup_handlers(web_app: tornado.web.Application, *, cli: RSIBoxCLI | None = None) -> None:

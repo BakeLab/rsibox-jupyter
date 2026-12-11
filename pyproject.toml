@@ -129,7 +129,6 @@ files = ["rsibox_jupyter", "tests", "hatch_build.py"]
 warn_unreachable = true
 enable_error_code = [
     "ignore-without-code",
-    "redundant-expr",
     "truthy-bool",
     "possibly-undefined",
     "unused-awaitable",
@@ -140,3 +139,25 @@ enable_error_code = [
 # Third-party packages without inline type information.
 module = ["traitlets.*", "jupyter_client.*", "jupyter_server.*", "IPython.*", "hatchling.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# SDK has annotations but does not yet ship a py.typed marker.
+module = ["rsibox.*"]
+follow_untyped_imports = true
+
+[[tool.mypy.overrides]]
+# Decorator/base-class typing is absent from these extension APIs.
+module = ["rsibox_jupyter.magics", "hatch_build"]
+disallow_subclassing_any = false
+disallow_untyped_decorators = false
+
+[[tool.mypy.overrides]]
+# Tests deliberately invoke Jupyter's untyped wire-compatibility helpers.
+module = ["test_wire"]
+disallow_untyped_calls = false
+disable_error_code = ["attr-defined"]
+
+[[tool.mypy.overrides]]
+# mypy cannot infer that terminate() changes the has_process property.
+module = ["test_bridge_and_provisioner"]
+warn_unreachable = false

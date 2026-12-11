@@ -344,7 +344,8 @@ async def test_provisioner_end_to_end_execute_interrupt_reconnect_and_shutdown()
         assert provisioner.bridge is not None
         assert provisioner.bridge.negotiated_subprotocol == WS_V1_SUBPROTOCOL
 
-        key = info["key"]
+        raw_key: str | bytes = info["key"]
+        key = raw_key.encode() if isinstance(raw_key, str) else raw_key
         ip = info["ip"]
         shell_sock.connect(f"tcp://{ip}:{info['shell_port']}")
         iopub_sock.setsockopt(zmq.SUBSCRIBE, b"")

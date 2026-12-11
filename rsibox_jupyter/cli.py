@@ -17,7 +17,7 @@ import urllib.error
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 from rsibox import ExecWaitTimeout, RsiboxAPIError, RsiboxClient, RunResult, upload_local_file
 
@@ -977,7 +977,7 @@ class RSIBoxCLI:
                 dir=dest_path.parent, prefix=".rsibox-download-", delete=False
             ) as tmp:
                 tmp_path = Path(tmp.name)
-                receipt = client.download_file(box_id, source, tmp)
+                receipt = client.download_file(box_id, source, cast("BinaryIO", tmp.file))
             os.replace(tmp_path, dest_path)
             tmp_path = None
         except (
@@ -1132,7 +1132,7 @@ class RSIBoxCLI:
         try:
             if spec is not None:
                 box: Mapping[str, Any] = client.create_sandbox(
-                    spec,  # type: ignore[arg-type]
+                    spec,
                     name=(name or "").strip() or DEFAULT_JUPYTER_NAME,
                     idempotency_key=idempotency_key or None,
                 )

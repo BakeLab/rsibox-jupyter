@@ -8,10 +8,11 @@ import logging
 import os
 import secrets
 import signal
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import httpx
+from jupyter_client.connect import KernelConnectionInfo
 from jupyter_client.provisioning.provisioner_base import KernelProvisionerBase
 from traitlets import Bool, Float, Int, Unicode
 
@@ -206,22 +207,25 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
                 km.write_connection_file(jupyter_session=jupyter_session)
             else:
                 km.write_connection_file()
-            self.connection_info = dict(km.get_connection_info())
+            self.connection_info = cast("KernelConnectionInfo", dict(km.get_connection_info()))
         else:
             key = self.connection_info.get("key") or secrets.token_hex(32).encode("ascii")
-            self.connection_info = {
-                "ip": "127.0.0.1",
-                "transport": "tcp",
-                "shell_port": shell_p,
-                "iopub_port": iopub_p,
-                "stdin_port": stdin_p,
-                "control_port": control_p,
-                "hb_port": hb_p,
-                "signature_scheme": str(
-                    self.connection_info.get("signature_scheme", "hmac-sha256")
-                ),
-                "key": key,
-            }
+            self.connection_info = cast(
+                "KernelConnectionInfo",
+                {
+                    "ip": "127.0.0.1",
+                    "transport": "tcp",
+                    "shell_port": shell_p,
+                    "iopub_port": iopub_p,
+                    "stdin_port": stdin_p,
+                    "control_port": control_p,
+                    "hb_port": hb_p,
+                    "signature_scheme": str(
+                        self.connection_info.get("signature_scheme", "hmac-sha256")
+                    ),
+                    "key": key,
+                },
+            )
 
         extra_arguments = kwargs.pop("extra_arguments", [])
         cmd = (
@@ -231,7 +235,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         )
         return await super().pre_launch(cmd=cmd, **kwargs)
 
-    async def launch_kernel(self, cmd: list[str], **kwargs: Any) -> dict[str, Any]:
+    async def launch_kernel(self, cmd: list[str], **kwargs: Any) -> KernelConnectionInfo:
         """Start the local ZMQ <-> remote WebSocket bridge and return connection info."""
         if self._conn is None or self._active_remote_kernel_id is None:
             raise RuntimeError("pre_launch() must be called before launch_kernel()")
@@ -250,7 +254,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             reconnect_max_delay=self.reconnect_max_delay,
         )
         try:
-            self.connection_info = await bridge.start()
+            self.connection_info = cast("KernelConnectionInfo", await bridge.start())
             async with asyncio.timeout(self.connect_timeout):
                 await bridge.wait_connected()
         except BaseException:
@@ -265,7 +269,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
 
         self._bridge = bridge
         self._exit_code = None
-        return dict(self.connection_info)
+        return self.connection_info.copy()
 
     async def poll(self) -> int | None:
         if self.has_process:

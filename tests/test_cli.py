@@ -27,7 +27,6 @@ from rsibox_jupyter.cli import (
     redact_secrets,
     valid_tunnel_host,
 )
-from rsibox_jupyter.magics import RSIBoxMagics, load_ipython_extension
 
 
 class _MockSDKClient:
@@ -716,6 +715,9 @@ async def test_sdk_box_project_file_exec_and_package_set_operations(tmp_path: Pa
 
 
 def test_ipython_magics_backed_by_sdk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    pytest.importorskip("IPython")
+    from rsibox_jupyter.magics import RSIBoxMagics, load_ipython_extension
+
     sdk = _MockSDKClient()
     sdk.sandboxes["sbx_magic"] = _sample_running_sandbox("sbx_magic", region="us-west-1")
     sdk.gpu_status_response = {
@@ -764,7 +766,10 @@ def test_ipython_magics_backed_by_sdk(monkeypatch: pytest.MonkeyPatch, tmp_path:
 
 @pytest.mark.parametrize("line", ["", "--unknown", "'unfinished"])
 def test_magic_argument_errors_are_ipython_usage_errors(line: str) -> None:
+    pytest.importorskip("IPython")
     from IPython.core.error import UsageError
+
+    from rsibox_jupyter.magics import RSIBoxMagics
 
     magic = RSIBoxMagics(cli=RSIBoxCLI(client=_MockSDKClient()))  # type: ignore[arg-type]
     with pytest.raises(UsageError):
@@ -773,8 +778,10 @@ def test_magic_argument_errors_are_ipython_usage_errors(line: str) -> None:
 
 def test_failed_download_preserves_destination_and_removes_partial(tmp_path: Path) -> None:
     class InterruptedSDK(_MockSDKClient):
-        def download_file(self, sandbox_id: str, path: str, out: BinaryIO) -> Any:
-            out.write(b"partial")
+        def download_file(
+            self, sandbox_id: str, path: str, sink: BinaryIO, *, timeout_s: float | None = None
+        ) -> dict[str, Any]:
+            sink.write(b"partial")
             raise KeyboardInterrupt
 
     dest = tmp_path / "data.bin"
