@@ -4,6 +4,13 @@ Official Jupyter ecosystem extension (`KernelProvisionerBase` + Jupyter Server v
 
 Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or `papermill` directly against remote RSIBox GPU sandboxes over **a single multiplexed authenticated WebSocket** (`wss://<tunnel_host>/api/kernels/{id}/channels`) — with zero browser redirects, zero hardcoded domains, and automatic kernelspec discovery.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <img src="docs/screenshots/overview-light.png" alt="RSIBox JupyterLab sidebar beside a sample notebook" width="1440">
+</picture>
+
+*UI preview with sample data. JupyterLab sidebar with an attached GPU sandbox and resource badges. The surrounding editor and notebook output are illustrative.*
+
 ## Features
 
 - **Zero registration required**: Installing `rsibox-jupyter` automatically registers:
