@@ -421,11 +421,6 @@ class OfferInfo:
 
 def offers_from_project_offers(payload: Mapping[str, Any]) -> list[OfferInfo]:
     """Convert an SDK ``ProjectOffersResponse`` payload into normalized :class:`OfferInfo` items."""
-    for key in ("offers", "items", "accelerators"):
-        val = payload.get(key)
-        if isinstance(val, list):
-            return [OfferInfo.from_dict(item) for item in val if isinstance(item, Mapping)]
-
     raw_gpus = payload.get("gpus")
     gpus = raw_gpus if isinstance(raw_gpus, Mapping) else {}
     raw_limits = payload.get("limits")
