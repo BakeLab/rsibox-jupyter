@@ -13,7 +13,6 @@ from IPython.core.magic import Magics, line_magic, magics_class
 
 from rsibox_jupyter.cli import RSIBoxCLI
 
-
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
