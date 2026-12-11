@@ -1,6 +1,6 @@
 # rsibox-jupyter
 
-Official Jupyter ecosystem extension (`KernelProvisionerBase` + Jupyter Server v2 + JupyterLab 4) for [RSIBox](https://github.com/BakeLab/inf_breadboard) GPU sandboxes.
+Official Jupyter ecosystem extension (`KernelProvisionerBase` + Jupyter Server v2 + JupyterLab 4) for [RSIBox](https://rsibox.ai) GPU sandboxes.
 
 Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or `papermill` directly against remote RSIBox GPU sandboxes over **a single multiplexed authenticated WebSocket** (`wss://<tunnel_host>/api/kernels/{id}/channels`) — with zero browser redirects, zero hardcoded domains, and automatic kernelspec discovery.
 
@@ -11,15 +11,15 @@ Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or
   - `RSIBox GPU (Python 3)` and `RSIBox CPU (Python 3)` kernelspecs
   - `rsibox_jupyter` Jupyter Server v2 extension (`/rsibox/*`)
 - **Single-WebSocket local ZMQ bridge**: Bridges 5 local loopback ZMQ sockets (`shell`, `iopub`, `stdin`, `control`, `hb`) to 1 authenticated remote `wss://` channel using `v1.kernel.websocket.jupyter.org` binary framing (with automatic JSON fallback), `30s` WebSocket keepalive pings, local heartbeat responses, and exponential-backoff auto-reconnect across Wi-Fi blips or laptop sleep without dropping GPU VRAM.
-- **Inherits `rsibox` CLI configuration**: Automatically respects your `rsibox` CLI login, active project, unified virtual domain, and optional `region` metadata. Secret tokens are sent strictly via `Authorization: token <token>` headers and redacted from errors and logs.
+- **Powered by the official `rsibox` Python SDK**: Uses [`rsibox`](https://github.com/BakeLab/inf_rsibox_sdk) (`RsiboxClient`) directly with zero CLI subprocess shell-outs. Automatically inherits `RSIBOX_API_KEY`, `RSIBOX_API_URL`, `RSIBOX_PROJECT`, and saved `rsibox login` / `rsibox project use` credentials, provisions TLS ingress tunnels, and bootstraps a headless `jupyter-server` inside the sandbox (idempotently reusing running servers and tokens on re-attach). Secret tokens are sent strictly via `Authorization: token <token>` headers and redacted from errors and logs.
 - **Safe sandbox lifecycle**: Shutting down a kernel only terminates the remote kernel (`DELETE /api/kernels/{id}`) and leaves your sandbox and files intact unless `auto_stop_on_shutdown=True` is explicitly configured.
 - **Universal fallback**: Includes `python -m rsibox_jupyter.launcher -f {connection_file}` for frontends that invoke `kernel.json` `argv` directly.
-- **IPython magics**: `%rsibox_push`, `%rsibox_pull`, and `%rsibox_gpu` backed by `rsibox box upload` / `download` / `gpu`.
+- **IPython magics**: `%rsibox_push`, `%rsibox_pull`, and `%rsibox_gpu` backed directly by the `rsibox` Python SDK.
 
 ## Requirements
 
 - Python **3.11+** (works across Python 3.11 / 3.12 / 3.13 / 3.14 `conda` and `venv` Jupyter installations)
-- Standalone [`rsibox`](https://github.com/BakeLab/inf_breadboard) CLI binary v1.4.0+ on `PATH` and logged in (`rsibox login` and `rsibox project use <slug>`)
+- RSIBox credentials via `RSIBOX_API_KEY` (and optional `RSIBOX_PROJECT` / `RSIBOX_API_URL`) or a saved [`rsibox login`](https://github.com/BakeLab/inf_rsibox_sdk) session
 
 ## Installation
 

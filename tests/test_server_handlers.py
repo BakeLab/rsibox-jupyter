@@ -205,3 +205,53 @@ async def test_server_handlers_end_to_end() -> None:
     finally:
         client.close()
         server.stop()
+
+
+@pytest.mark.asyncio
+async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode() -> None:
+    cli = _FakeCLI()
+    web_app = tornado.web.Application(
+        base_url="/",
+        xsrf_cookies=False,
+        disable_check_xsrf=True,
+        identity_provider=_StubIdentityProvider(),
+        allow_remote_access=True,
+    )
+    setup_handlers(web_app, cli=cli)
+
+    sockets = tornado.netutil.bind_sockets(0, "127.0.0.1")
+    port = sockets[0].getsockname()[1]
+    server = tornado.httpserver.HTTPServer(web_app)
+    server.add_sockets(sockets)
+    client = AsyncHTTPClient()
+
+    try:
+        base = f"http://127.0.0.1:{port}"
+
+        # Non-list allow_cidrs -> 400
+        res = await client.fetch(
+            HTTPRequest(
+                f"{base}/rsibox/connect",
+                method="POST",
+                body=json.dumps({"allow_cidrs": "0.0.0.0/0"}),
+                headers={"Content-Type": "application/json"},
+            ),
+            raise_error=False,
+        )
+        assert res.code == 400
+
+        # Valid list allow_cidrs -> forwarded to astart_jupyter
+        res = await client.fetch(
+            HTTPRequest(
+                f"{base}/rsibox/connect",
+                method="POST",
+                body=json.dumps({"accelerator": "class=cuda:1", "allow_cidrs": ["10.0.0.0/8"]}),
+                headers={"Content-Type": "application/json"},
+            )
+        )
+        assert res.code == 200
+        _, (_, kwargs) = cli.calls[-1]
+        assert kwargs["allow_cidrs"] == ["10.0.0.0/8"]
+    finally:
+        client.close()
+        server.stop()

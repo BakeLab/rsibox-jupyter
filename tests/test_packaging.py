@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from pathlib import Path
 
 import rsibox_jupyter
+from rsibox_jupyter.cli import load_jupyter_remote_script
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_pyproject_metadata_python311_and_no_rsibox_dep() -> None:
+def _extract_dep_name(spec: str) -> str:
+    return re.split(r"[\s@<>=!~;]", spec.strip(), maxsplit=1)[0].lower()
+
+
+def test_pyproject_metadata_python311_and_rsibox_sdk_dep() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
 
@@ -33,16 +39,14 @@ def test_pyproject_metadata_python311_and_no_rsibox_dep() -> None:
     }
     assert expected_classifiers.issubset(classifiers)
 
-    # CRITICAL: rsibox Python package must NOT be in dependencies so Python 3.11-3.13 envs work.
-    dep_names = [
-        dep.split(">=")[0].split("<=")[0].split("==")[0].split("<")[0].split(">")[0].strip().lower()
-        for dep in project["dependencies"]
-    ]
-    assert "rsibox" not in dep_names
+    dep_names = [_extract_dep_name(dep) for dep in project["dependencies"]]
+    assert "rsibox" in dep_names
     assert "jupyter-client" in dep_names
     assert "jupyter-server" in dep_names
     assert "pyzmq" in dep_names
     assert "websockets" in dep_names
+
+    assert pyproject["tool"]["hatch"]["metadata"]["allow-direct-references"] is True
 
     provisioners = project["entry-points"]["jupyter_client.kernel_provisioners"]
     assert (
@@ -56,6 +60,14 @@ def test_pyproject_metadata_python311_and_no_rsibox_dep() -> None:
     )
     assert shared_data["kernelspecs/rsibox-gpu"] == "share/jupyter/kernels/rsibox-gpu"
     assert shared_data["kernelspecs/rsibox-cpu"] == "share/jupyter/kernels/rsibox-cpu"
+
+
+def test_bundled_jupyter_remote_bootstrap_script() -> None:
+    script = load_jupyter_remote_script()
+    assert script.startswith("#!/bin/sh\n")
+    assert "RSIBOX_JUPYTER_READY" in script
+    assert "JUPYTER_TOKEN" in script
+    assert "--ServerApp.ip=127.0.0.1" in script
 
 
 def test_server_config_and_extension_hooks() -> None:

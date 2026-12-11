@@ -1,4 +1,4 @@
-"""IPython line magics backed by the `rsibox` CLI (`%rsibox_push`, `%rsibox_pull`, `%rsibox_gpu`)."""
+"""IPython line magics backed by the official `rsibox` Python SDK (`%rsibox_push`, `%rsibox_pull`, `%rsibox_gpu`)."""
 
 from __future__ import annotations
 

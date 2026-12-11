@@ -100,6 +100,10 @@ class ConnectHandler(_RSIBoxBaseHandler):
                     no_install=bool(payload.get("no_install", False)),
                 )
             else:
+                raw_cidrs = payload.get("allow_cidrs")
+                if raw_cidrs is not None and not isinstance(raw_cidrs, list):
+                    raise ValueError("allow_cidrs must be a list of IPv4 CIDR strings")
+                allow_cidrs = [str(c) for c in raw_cidrs] if raw_cidrs else None
                 conn = await self.get_cli().astart_jupyter(
                     accelerator=str(payload["accelerator"]) if payload.get("accelerator") else None,
                     cores=int(payload["cores"]) if payload.get("cores") is not None else None,
@@ -108,6 +112,7 @@ class ConnectHandler(_RSIBoxBaseHandler):
                     life=str(payload["life"]) if payload.get("life") else None,
                     name=str(payload["name"]) if payload.get("name") else None,
                     region=str(payload["region"]) if payload.get("region") else None,
+                    allow_cidrs=allow_cidrs,
                     port=int(payload["port"]) if payload.get("port") is not None else None,
                     workspace=str(payload["workspace"]) if payload.get("workspace") else None,
                     no_install=bool(payload.get("no_install", False)),
@@ -142,6 +147,8 @@ class UploadHandler(_RSIBoxBaseHandler):
 
         try:
             output = await self.get_cli().aupload(box_id, source, destination, mode=mode)
+        except (ValueError, TypeError) as exc:
+            raise tornado.web.HTTPError(400, reason=f"Invalid upload parameter: {exc}") from exc
         except RSIBoxCLIError as exc:
             self._write_cli_error(exc)
             return

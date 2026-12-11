@@ -50,7 +50,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
     remote_kernel_id = Unicode("", allow_none=True).tag(config=True)
     auto_stop_on_shutdown = Bool(False).tag(config=True)
     project = Unicode("", allow_none=True).tag(config=True)
-    cli_executable = Unicode("rsibox").tag(config=True)
+    base_url = Unicode("", allow_none=True).tag(config=True)
     ping_interval = Float(30.0).tag(config=True)
     ping_timeout = Float(20.0).tag(config=True)
     reconnect_base_delay = Float(0.5).tag(config=True)
@@ -69,7 +69,8 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
     def _get_cli(self) -> RSIBoxCLI:
         if self._cli is None:
             project = self.project or os.environ.get("RSIBOX_PROJECT") or None
-            self._cli = RSIBoxCLI(executable=self.cli_executable, project=project)
+            base_url = self.base_url or os.environ.get("RSIBOX_API_URL") or None
+            self._cli = RSIBoxCLI(base_url=base_url, project=project)
         return self._cli
 
     def _get_http(self) -> httpx.AsyncClient:
