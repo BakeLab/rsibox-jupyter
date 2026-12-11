@@ -1,12 +1,12 @@
 """Local loopback ZMQ <-> single authenticated remote Jupyter WebSocket bridge.
 
 Bridges 5 local 127.0.0.1 ZMQ sockets (ROUTER for shell/control/stdin, PUB for iopub,
-REP for hb) to 1 authenticated remote ``wss://<tunnel_host>/api/kernels/{id}/channels``
+REP for hb) to 1 authenticated remote Jupyter channels
 WebSocket using ``Authorization: token <token>`` headers.
 
 Design highlights:
-- Uses ``v1.kernel.websocket.jupyter.org`` binary framing with automatic JSON fallback.
-- Sends WebSocket PING keepalives every 30s (well under tunnelingress 5m idle timeout).
+- Uses ``v1.kernel.websocket.jupyter.org`` binary framing only.
+- Sends WebSocket PING keepalives every 30s.
 - Answers ZMQ heartbeat (``hb``) locally so brief Wi-Fi drops never kill local clients.
 - Exponential-backoff auto-reconnect preserves remote kernel ID and GPU VRAM.
 """
@@ -404,6 +404,9 @@ class ZmqWsBridge:
                     ping_timeout=self.ping_timeout,
                     max_size=None,
                 ) as ws:
+                    if ws.subprotocol != WS_V1_SUBPROTOCOL:
+                        self._fail("remote Jupyter Server must support WebSocket v1")
+                        return
                     connected_at = loop.time()
                     self._active_ws = ws
                     self.negotiated_subprotocol = ws.subprotocol
@@ -412,7 +415,7 @@ class ZmqWsBridge:
                     logger.info(
                         "Connected RSIBox WebSocket bridge (%s, subprotocol=%s)",
                         self._redact(self.ws_url),
-                        self.negotiated_subprotocol or "legacy-json",
+                        self.negotiated_subprotocol,
                     )
                     try:
                         await self._serve_connection(ws)

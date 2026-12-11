@@ -122,6 +122,8 @@ class ConnectHandler(_RSIBoxBaseHandler):
         box_id = str(payload.get("box_id", "")).strip() or None
 
         try:
+            if "allow_cidrs" in payload:
+                raise ValueError("allow_cidrs is no longer supported; Jupyter uses authenticated private port connections")
             if box_id:
                 conn = await self.get_cli().astart_jupyter(
                     box_id,
@@ -130,10 +132,6 @@ class ConnectHandler(_RSIBoxBaseHandler):
                     no_install=bool(payload.get("no_install", False)),
                 )
             else:
-                raw_cidrs = payload.get("allow_cidrs")
-                if raw_cidrs is not None and not isinstance(raw_cidrs, list):
-                    raise ValueError("allow_cidrs must be a list of IPv4 CIDR strings")
-                allow_cidrs = [str(c) for c in raw_cidrs] if raw_cidrs else None
                 conn = await self.get_cli().astart_jupyter(
                     accelerator=str(payload["accelerator"]) if payload.get("accelerator") else None,
                     cores=int(payload["cores"]) if payload.get("cores") is not None else None,
@@ -142,7 +140,6 @@ class ConnectHandler(_RSIBoxBaseHandler):
                     life=str(payload["life"]) if payload.get("life") else None,
                     name=str(payload["name"]) if payload.get("name") else None,
                     region=str(payload["region"]) if payload.get("region") else None,
-                    allow_cidrs=allow_cidrs,
                     port=int(payload["port"]) if payload.get("port") is not None else None,
                     workspace=str(payload["workspace"]) if payload.get("workspace") else None,
                     no_install=bool(payload.get("no_install", False)),
@@ -153,13 +150,14 @@ class ConnectHandler(_RSIBoxBaseHandler):
             self._write_cli_error(exc)
             return
 
-        connections: dict[str, JupyterConnectionInfo] = self.settings.setdefault(
-            "rsibox_connections", {}
-        )
-        connections[conn.box_id] = conn
-        response = conn.to_public_dict()
-        response["kernel_name"] = self._install_box_kernel(conn)
-        _ = self.finish(json.dumps(response))
+        try:
+            response = conn.to_public_dict()
+            response.pop("url", None)
+            response.pop("ws_url", None)
+            response["kernel_name"] = self._install_box_kernel(conn)
+            _ = self.finish(json.dumps(response))
+        finally:
+            await conn.aclose()
 
 
 class UploadHandler(_RSIBoxBaseHandler):
@@ -213,7 +211,6 @@ def setup_handlers(web_app: Any, *, cli: RSIBoxCLI | None = None) -> None:
     """Register all ``/rsibox/*`` routes on a Jupyter Server Tornado ``web_app``."""
     if cli is not None:
         web_app.settings["rsibox_cli"] = cli
-    web_app.settings.setdefault("rsibox_connections", {})
 
     base_url = web_app.settings.get("base_url", "/")
     handlers = [

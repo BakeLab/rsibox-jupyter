@@ -15,10 +15,8 @@ from rsibox_jupyter.wire import (
     ZMQ_DELIMITER,
     JupyterMessage,
     WireProtocolError,
-    decode_ws_json,
     decode_ws_message,
     decode_ws_v1,
-    encode_ws_json,
     encode_ws_message,
     encode_ws_v1,
     message_to_zmq_frames,
@@ -83,31 +81,16 @@ def test_ws_v1_roundtrip_and_jupyter_server_interop() -> None:
     assert decoded.buffers == msg.buffers
 
 
-def test_ws_json_text_and_legacy_binary_buffers_roundtrip() -> None:
-    text_msg = _sample_message()
-    raw_text = encode_ws_json(text_msg)
-    assert isinstance(raw_text, str)
-    decoded_text = decode_ws_json(raw_text)
-    assert decoded_text.header == text_msg.header
-    assert decoded_text.buffers == ()
-
-    bin_msg = _sample_message(buffers=(b"\xde\xad\xbe\xef", b"buf2"))
-    raw_bin = encode_ws_json(bin_msg)
-    assert isinstance(raw_bin, bytes)
-    decoded_bin = decode_ws_json(raw_bin)
-    assert decoded_bin.content == bin_msg.content
-    assert decoded_bin.buffers == (b"\xde\xad\xbe\xef", b"buf2")
-
-
 def test_subprotocol_dispatch() -> None:
     msg = _sample_message(buffers=(b"abc",))
     v1_payload = encode_ws_message(msg, subprotocol=WS_V1_SUBPROTOCOL)
     assert isinstance(v1_payload, bytes)
     assert decode_ws_message(v1_payload, subprotocol=WS_V1_SUBPROTOCOL).buffers == (b"abc",)
 
-    legacy_payload = encode_ws_message(_sample_message(), subprotocol=None)
-    assert isinstance(legacy_payload, str)
-    assert decode_ws_message(legacy_payload, subprotocol=None).msg_id == "msg-001"
+    with pytest.raises(WireProtocolError, match="negotiate"):
+        encode_ws_message(msg, subprotocol=None)
+    with pytest.raises(WireProtocolError, match="binary"):
+        decode_ws_message("{}", subprotocol=WS_V1_SUBPROTOCOL)
 
 
 def test_malformed_frames_rejected() -> None:
@@ -152,9 +135,3 @@ def test_malformed_frames_rejected() -> None:
     bad_offsets = struct.pack("<7Q", 6, 56, 60, 58, 62, 64, 66) + b"0" * 20
     with pytest.raises(WireProtocolError, match="monotonic"):
         decode_ws_v1(bad_offsets)
-
-    # Malformed legacy JSON: non-object header
-    with pytest.raises(WireProtocolError, match="header"):
-        decode_ws_json(
-            '{"channel":"shell","header":[],"parent_header":{},"metadata":{},"content":{}}'
-        )

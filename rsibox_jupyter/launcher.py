@@ -187,8 +187,11 @@ async def run_launcher(
                         kernel_api_url(conn.url, remote_kernel_id),
                         headers=conn.auth_headers(),
                     )
-            if auto_stop:
-                await rsibox.astop_box(conn.box_id)
+            try:
+                if auto_stop:
+                    await rsibox.astop_box(conn.box_id)
+            finally:
+                await conn.aclose()
 
     return exit_code
 

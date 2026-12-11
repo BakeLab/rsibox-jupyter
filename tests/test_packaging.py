@@ -80,7 +80,7 @@ def test_server_config_and_extension_hooks() -> None:
     assert rsibox_jupyter._jupyter_labextension_paths() == [
         {"src": "labextension", "dest": "@rsibox/jupyter"}
     ]
-    assert callable(rsibox_jupyter.load_jupyter_server_extension)
+    assert callable(rsibox_jupyter._load_jupyter_server_extension)
 
 
 def test_kernelspecs_valid() -> None:

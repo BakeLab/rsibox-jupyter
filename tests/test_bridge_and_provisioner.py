@@ -316,7 +316,6 @@ async def test_provisioner_end_to_end_execute_interrupt_reconnect_and_shutdown()
         url=rest_server.url,
         ws_url=ws_server.ws_url,
         token=token,
-        tunnel_host="127.0.0.1",
         port=ws_server.port,
         region="us-west-2",
         created=True,

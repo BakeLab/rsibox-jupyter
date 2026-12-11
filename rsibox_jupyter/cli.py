@@ -5,21 +5,27 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.resources
-import ipaddress
 import json
 import math
 import os
 import posixpath
 import re
 import tempfile
-import time
+import threading
 import urllib.error
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
-from rsibox import ExecWaitTimeout, RsiboxAPIError, RsiboxClient, RunResult, upload_local_file
+from rsibox import (
+    ExecWaitTimeout,
+    RsiboxAPIError,
+    RsiboxClient,
+    RunResult,
+    SandboxPortConnection,
+    upload_local_file,
+)
 
 REDACTED = "***REDACTED***"
 
@@ -30,11 +36,6 @@ DEFAULT_JUPYTER_CORES = 2
 DEFAULT_JUPYTER_MEMORY_MB = 4096
 DEFAULT_JUPYTER_DISK_MB = 51200
 DEFAULT_JUPYTER_LIFE = "24h"
-DEFAULT_JUPYTER_ALLOW_CIDRS: tuple[str, ...] = ("0.0.0.0/0",)
-INGRESS_TLS_PORT = 443
-MAX_INGRESS_ALLOW_CIDRS = 16
-JUPYTER_TUNNEL_WAIT_MAX_S = 15.0
-JUPYTER_TUNNEL_POLL_DELAY_S = 0.5
 JUPYTER_BOOTSTRAP_TIMEOUT_S = 600
 JUPYTER_READY_PREFIX = "RSIBOX_JUPYTER_READY "
 _MAX_READY_LINE_LEN = 64 * 1024
@@ -42,7 +43,6 @@ _MAX_READY_LINE_LEN = 64 * 1024
 _PENDING_SANDBOX_STATES = frozenset({"requested", "queued", "scheduled", "creating"})
 _VALID_ACCELERATOR_CLASSES = frozenset({"cuda", "rocm", "xpu", "mps"})
 _JUPYTER_TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
-_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(Authorization\s*:\s*(?:token|Bearer)\s+)([^\s'\"\\,;]+)", re.IGNORECASE),
@@ -205,29 +205,6 @@ def parse_file_mode(mode: str | int | None) -> int | None:
     return val
 
 
-def normalize_allow_cidrs(cidrs: Sequence[str] | None) -> list[str]:
-    """Validate and canonicalize IPv4 ingress allow-list CIDRs."""
-    raw_list = list(cidrs) if cidrs else list(DEFAULT_JUPYTER_ALLOW_CIDRS)
-    if len(raw_list) > MAX_INGRESS_ALLOW_CIDRS:
-        raise ValueError(f"allow_cidrs must contain at most {MAX_INGRESS_ALLOW_CIDRS} IPv4 CIDRs")
-    networks: list[ipaddress.IPv4Network] = []
-    for entry in raw_list:
-        try:
-            net = ipaddress.IPv4Network(str(entry).strip(), strict=False)
-        except ValueError as exc:
-            raise ValueError(
-                f"allow_cidrs entry {entry!r} must be an IPv4 CIDR such as 203.0.113.7/32"
-            ) from exc
-        networks.append(net)
-    networks.sort(key=lambda n: (int(n.network_address), n.prefixlen))
-    canonical: list[str] = []
-    for net in networks:
-        s = str(net)
-        if not canonical or canonical[-1] != s:
-            canonical.append(s)
-    return canonical
-
-
 def validate_jupyter_port(port: int | None) -> int:
     """Validate and normalize the guest loopback Jupyter TCP port."""
     effective = DEFAULT_JUPYTER_PORT if port is None else int(port)
@@ -246,14 +223,6 @@ def validate_jupyter_workspace(workspace: str | None) -> str:
     if not cleaned.startswith("/"):
         raise ValueError("workspace must be an absolute POSIX path")
     return cleaned
-
-
-def valid_tunnel_host(host: str) -> bool:
-    """Return True iff ``host`` is a lowercase multi-label DNS name without trailing dot."""
-    if not host or len(host) > 253 or host != host.lower():
-        return False
-    labels = host.split(".")
-    return len(labels) >= 2 and all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
 
 
 def parse_jupyter_ready_output(raw: str) -> tuple[str, bool]:
@@ -312,30 +281,6 @@ def _format_gpu_status(status: Mapping[str, Any]) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class TunnelInfo:
-    """Public TLS ingress endpoint exposed by a running RSIBox sandbox."""
-
-    port: int
-    host: str
-    tls_port: int = INGRESS_TLS_PORT
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> TunnelInfo:
-        return cls(
-            port=int(data["port"]),
-            host=str(data["host"]),
-            tls_port=int(data.get("tls_port", INGRESS_TLS_PORT)),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "port": self.port,
-            "host": self.host,
-            "tls_port": self.tls_port,
-        }
-
-
-@dataclass(frozen=True, slots=True)
 class AcceleratorInfo:
     """GPU accelerator specification attached to a sandbox."""
 
@@ -379,7 +324,6 @@ class BoxInfo:
     memory_mb: int | None = None
     disk_mb: int | None = None
     accelerator: AcceleratorInfo | None = None
-    tunnels: tuple[TunnelInfo, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -388,25 +332,16 @@ class BoxInfo:
         spec = raw_spec if isinstance(raw_spec, Mapping) else {}
         raw_cpu = spec.get("cpu")
         cpu = raw_cpu if isinstance(raw_cpu, Mapping) else {}
-        raw_accel = spec.get("accelerator") or data.get("accelerator")
+        raw_accel = spec.get("accelerator")
         accelerator: AcceleratorInfo | None = None
         if isinstance(raw_accel, Mapping):
             accelerator = AcceleratorInfo.from_dict(raw_accel)
-        elif isinstance(raw_accel, str) and raw_accel.strip():
-            accelerator = AcceleratorInfo(model=raw_accel.strip())
-
-        raw_tunnels = data.get("tunnels") or []
-        tunnels = tuple(
-            TunnelInfo.from_dict(item) for item in raw_tunnels if isinstance(item, Mapping)
-        )
 
         region_val = data.get("region")
         region = str(region_val) if isinstance(region_val, str) and region_val.strip() else None
 
-        raw_cores = cpu.get("vcpus") if cpu.get("vcpus") is not None else spec.get("cores")
-        raw_memory = (
-            cpu.get("memory_mb") if cpu.get("memory_mb") is not None else spec.get("memory_mb")
-        )
+        raw_cores = cpu.get("vcpus")
+        raw_memory = cpu.get("memory_mb")
         raw_disk = spec.get("disk_mb")
 
         return cls(
@@ -420,7 +355,6 @@ class BoxInfo:
             memory_mb=int(raw_memory) if raw_memory is not None else None,
             disk_mb=int(raw_disk) if raw_disk is not None else None,
             accelerator=accelerator,
-            tunnels=tunnels,
             raw=dict(data),
         )
 
@@ -430,7 +364,6 @@ class BoxInfo:
             "name": self.name,
             "state": self.state,
             "project_id": self.project_id,
-            "tunnels": [t.to_dict() for t in self.tunnels],
         }
         if self.region is not None:
             out["region"] = self.region
@@ -463,30 +396,6 @@ class OfferInfo:
     region: str | None = None
     available: bool = True
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> OfferInfo:
-        region_val = data.get("region")
-        region = str(region_val) if isinstance(region_val, str) and region_val.strip() else None
-        gpu_model = data.get("gpu_model") or data.get("model")
-        accelerator = data.get("accelerator")
-        if accelerator is None and gpu_model:
-            count = int(data.get("gpu_count", 1) or 1)
-            accelerator = f"{gpu_model}:{count}"
-        raw_cores = data.get("cores") if data.get("cores") is not None else data.get("vcpus")
-        return cls(
-            id=str(data.get("id") or data.get("slug") or data.get("name") or ""),
-            name=str(data.get("name") or data.get("id") or ""),
-            accelerator=str(accelerator) if accelerator else None,
-            gpu_model=str(gpu_model) if gpu_model else None,
-            gpu_count=int(data.get("gpu_count", 0) or 0),
-            cores=int(raw_cores) if raw_cores is not None else None,
-            memory_mb=int(data["memory_mb"]) if data.get("memory_mb") is not None else None,
-            disk_mb=int(data["disk_mb"]) if data.get("disk_mb") is not None else None,
-            region=region,
-            available=bool(data.get("available", True)),
-            raw=dict(data),
-        )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -592,7 +501,7 @@ class JupyterConnectionInfo:
     url: str
     ws_url: str
     token: str = field(repr=False)
-    tunnel_host: str = ""
+    _forward: SandboxPortConnection | None = field(default=None, repr=False, compare=False)
     port: int = DEFAULT_JUPYTER_PORT
     region: str | None = None
     workspace: str = DEFAULT_JUPYTER_WORKSPACE
@@ -602,42 +511,18 @@ class JupyterConnectionInfo:
     def __repr__(self) -> str:
         return (
             f"JupyterConnectionInfo(box_id={self.box_id!r}, url={self.url!r}, "
-            f"ws_url={self.ws_url!r}, token={REDACTED!r}, tunnel_host={self.tunnel_host!r}, "
+            f"ws_url={self.ws_url!r}, token={REDACTED!r}, "
             f"port={self.port!r}, region={self.region!r}, workspace={self.workspace!r}, "
             f"created={self.created!r}, reused={self.reused!r})"
         )
 
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> JupyterConnectionInfo:
-        url = str(data.get("url", "")).rstrip("/")
-        ws_url = str(data.get("ws_url", "")).rstrip("/")
-        if not ws_url and url:
-            if url.startswith("https://"):
-                ws_url = "wss://" + url.removeprefix("https://")
-            elif url.startswith("http://"):
-                ws_url = "ws://" + url.removeprefix("http://")
-        token = str(data.get("token", ""))
-        box_id = str(data.get("box_id", ""))
-        if not box_id or not url or not ws_url or not token:
-            raise RSIBoxCLIError(
-                "Jupyter connection response is missing required fields "
-                "(box_id, url, ws_url, token)",
-                secrets=(token,),
-            )
-        region_val = data.get("region")
-        region = str(region_val) if isinstance(region_val, str) and region_val.strip() else None
-        return cls(
-            box_id=box_id,
-            url=url,
-            ws_url=ws_url,
-            token=token,
-            tunnel_host=str(data.get("tunnel_host", "")),
-            port=int(data.get("port", DEFAULT_JUPYTER_PORT)),
-            region=region,
-            workspace=str(data.get("workspace", DEFAULT_JUPYTER_WORKSPACE)),
-            created=bool(data.get("created", False)),
-            reused=bool(data.get("reused", False)),
-        )
+    def close(self) -> None:
+        """Close this connection's local forward; leave the sandbox running."""
+        if self._forward is not None:
+            self._forward.close()
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
 
     def auth_headers(self) -> dict[str, str]:
         """Return HTTP/WebSocket Authorization headers (never query parameters)."""
@@ -649,7 +534,6 @@ class JupyterConnectionInfo:
             "box_id": self.box_id,
             "url": self.url,
             "ws_url": self.ws_url,
-            "tunnel_host": self.tunnel_host,
             "port": self.port,
             "workspace": self.workspace,
             "created": self.created,
@@ -677,8 +561,6 @@ class RSIBoxCLI:
         api_key: str | None = None,
         project: str | None = None,
         timeout: float = 180.0,
-        tunnel_wait_max_s: float = JUPYTER_TUNNEL_WAIT_MAX_S,
-        tunnel_poll_delay_s: float = JUPYTER_TUNNEL_POLL_DELAY_S,
         client_factory: Callable[..., RsiboxClient] | None = None,
     ) -> None:
         self._client = client
@@ -686,8 +568,6 @@ class RSIBoxCLI:
         self._api_key = api_key
         self.project = project
         self.timeout = timeout
-        self.tunnel_wait_max_s = tunnel_wait_max_s
-        self.tunnel_poll_delay_s = tunnel_poll_delay_s
         self._client_factory = client_factory or RsiboxClient
 
     def _get_client(self) -> RsiboxClient:
@@ -751,75 +631,6 @@ class RSIBoxCLI:
         runtime = str(spec.get("runtime", ""))
         if runtime != "sandbox-vm":
             raise RSIBoxCLIError("jupyter requires a Linux sandbox-vm Box")
-        network = str(box.get("network", ""))
-        if network != "gateway":
-            raise RSIBoxCLIError("jupyter requires gateway networking for TLS ingress")
-
-    @staticmethod
-    def _find_jupyter_tunnel(box: Mapping[str, Any], port: int) -> Mapping[str, Any] | None:
-        tunnels = box.get("tunnels")
-        if not isinstance(tunnels, list):
-            return None
-        for tunnel in tunnels:
-            if not isinstance(tunnel, Mapping):
-                continue
-            if int(tunnel.get("port", 0)) != port:
-                continue
-            host = str(tunnel.get("host", ""))
-            if not valid_tunnel_host(host):
-                raise RSIBoxCLIError(f"invalid tunnel host {host!r} for port {port}")
-            return tunnel
-        return None
-
-    def _resolve_jupyter_tunnel(
-        self,
-        client: RsiboxClient,
-        box: Mapping[str, Any],
-        port: int,
-    ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-        found = self._find_jupyter_tunnel(box, port)
-        if found is not None:
-            return found, box
-
-        raw_spec = box.get("spec")
-        spec = raw_spec if isinstance(raw_spec, Mapping) else {}
-        ingress = spec.get("ingress") if isinstance(spec.get("ingress"), Mapping) else None
-        ingress_ports = ingress.get("ports") if isinstance(ingress, Mapping) else None
-        box_id = str(box.get("id", ""))
-        if not isinstance(ingress_ports, list) or port not in ingress_ports:
-            raise RSIBoxCLIError(
-                f"box {box_id} does not expose ingress port {port}; "
-                f"create a Box with ingress port {port} (or launch without box_id)"
-            )
-
-        deadline = time.monotonic() + max(0.0, float(self.tunnel_wait_max_s))
-        current: Mapping[str, Any] = box
-        while time.monotonic() < deadline:
-            if self.tunnel_poll_delay_s > 0:
-                time.sleep(min(self.tunnel_poll_delay_s, max(0.0, deadline - time.monotonic())))
-            refreshed = client.get_sandbox(box_id)
-            if refreshed.get("id") != box_id:
-                raise RSIBoxCLIError("sandbox response has invalid identity")
-            current = refreshed
-            if str(current.get("state", "")) != "running":
-                raise RSIBoxCLIError(
-                    f"box is {current.get('state')}; jupyter requires a running Box"
-                )
-            found = self._find_jupyter_tunnel(current, port)
-            if found is not None:
-                return found, current
-
-        raise RSIBoxCLIError(
-            f"box {box_id} configures ingress port {port}, but its tunnel hostname "
-            "is not available yet; retry shortly"
-        )
-
-    @staticmethod
-    def _jupyter_endpoint_urls(tunnel: Mapping[str, Any]) -> tuple[str, str]:
-        host = str(tunnel["host"])
-        tls_port = int(tunnel.get("tls_port") or INGRESS_TLS_PORT)
-        authority = f"{host}:{tls_port}" if tls_port not in (0, INGRESS_TLS_PORT) else host
-        return f"https://{authority}", f"wss://{authority}"
 
     def _prepare_jupyter(
         self,
@@ -840,7 +651,7 @@ class RSIBoxCLI:
             user="root",
             timeout_s=JUPYTER_BOOTSTRAP_TIMEOUT_S,
         )
-        if result.exit_code != 0 or result.state not in {"done", "succeeded"}:
+        if result.exit_code != 0 or result.state != "done":
             detail = (result.stderr or result.stdout or "").strip()
             code_part = (
                 f"exited with code {result.exit_code}"
@@ -1085,7 +896,6 @@ class RSIBoxCLI:
         life: str | None = None,
         name: str | None = None,
         region: str | None = None,
-        allow_cidrs: Sequence[str] | None = None,
         idempotency_key: str | None = None,
         port: int | None = None,
         workspace: str | None = None,
@@ -1106,7 +916,6 @@ class RSIBoxCLI:
                 DEFAULT_JUPYTER_MEMORY_MB if memory is None else parse_size_mib(memory)
             )
             effective_disk_mb = DEFAULT_JUPYTER_DISK_MB if disk is None else parse_size_mib(disk)
-            effective_cidrs = normalize_allow_cidrs(allow_cidrs)
 
             spec = {
                 "runtime": "sandbox-vm",
@@ -1117,10 +926,6 @@ class RSIBoxCLI:
                 },
                 "disk_mb": effective_disk_mb,
                 "life": (life or "").strip() or DEFAULT_JUPYTER_LIFE,
-                "ingress": {
-                    "ports": [effective_port],
-                    "allow_cidrs": effective_cidrs,
-                },
             }
             if accelerator:
                 accel_req = parse_accelerator_spec(accelerator)
@@ -1158,7 +963,6 @@ class RSIBoxCLI:
                 raise RSIBoxCLIError("box_id is required to attach to an existing Box")
 
             self._validate_jupyter_box(box)
-            tunnel, box = self._resolve_jupyter_tunnel(client, box, effective_port)
             token, reused = self._prepare_jupyter(
                 client,
                 resolved_id,
@@ -1166,6 +970,8 @@ class RSIBoxCLI:
                 workspace=effective_workspace,
                 no_install=no_install,
             )
+            forward = client.connect_sandbox_port(resolved_id, effective_port)
+            forward.__enter__()
         except (
             RSIBoxCLIError,
             RsiboxAPIError,
@@ -1177,7 +983,8 @@ class RSIBoxCLI:
         ) as exc:
             raise self._wrap_error(exc) from exc
 
-        base_url, ws_url = self._jupyter_endpoint_urls(tunnel)
+        base_url = forward.url
+        ws_url = "ws://" + base_url.removeprefix("http://")
         region_val = box.get("region")
         resolved_region = (
             str(region_val).strip() if isinstance(region_val, str) and region_val.strip() else None
@@ -1187,7 +994,7 @@ class RSIBoxCLI:
             url=base_url,
             ws_url=ws_url,
             token=token,
-            tunnel_host=str(tunnel["host"]),
+            _forward=forward,
             port=effective_port,
             region=resolved_region,
             workspace=effective_workspace,
@@ -1301,25 +1108,44 @@ class RSIBoxCLI:
         life: str | None = None,
         name: str | None = None,
         region: str | None = None,
-        allow_cidrs: Sequence[str] | None = None,
         idempotency_key: str | None = None,
         port: int | None = None,
         workspace: str | None = None,
         no_install: bool = False,
     ) -> JupyterConnectionInfo:
-        return await asyncio.to_thread(
-            self.start_jupyter,
-            box_id,
-            accelerator=accelerator,
-            cores=cores,
-            memory=memory,
-            disk=disk,
-            life=life,
-            name=name,
-            region=region,
-            allow_cidrs=allow_cidrs,
-            idempotency_key=idempotency_key,
-            port=port,
-            workspace=workspace,
-            no_install=no_install,
-        )
+        lock = threading.Lock()
+        cancelled = False
+        result: JupyterConnectionInfo | None = None
+
+        def start() -> JupyterConnectionInfo:
+            nonlocal result
+            conn = self.start_jupyter(
+                box_id,
+                accelerator=accelerator,
+                cores=cores,
+                memory=memory,
+                disk=disk,
+                life=life,
+                name=name,
+                region=region,
+                idempotency_key=idempotency_key,
+                port=port,
+                workspace=workspace,
+                no_install=no_install,
+            )
+            with lock:
+                if not cancelled:
+                    result = conn
+                    return conn
+            conn.close()
+            return conn
+
+        try:
+            return await asyncio.to_thread(start)
+        except asyncio.CancelledError:
+            with lock:
+                cancelled = True
+                conn = result
+            if conn is not None:
+                await conn.aclose()
+            raise

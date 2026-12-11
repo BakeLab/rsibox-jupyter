@@ -4,8 +4,6 @@ Supports:
 - ZMQ multipart frames with ``<IDS|MSG>`` delimiter, HMAC-SHA256 signing/verification,
   and trailing binary buffer frames.
 - Jupyter Server WebSocket v1 binary framing (``v1.kernel.websocket.jupyter.org``).
-- Legacy Jupyter Server WebSocket JSON framing (text JSON + big-endian uint32 binary
-  framing when binary buffers are present).
 """
 
 from __future__ import annotations
@@ -269,94 +267,15 @@ def decode_ws_v1(payload: bytes) -> JupyterMessage:
     )
 
 
-def encode_ws_json(msg: JupyterMessage) -> str | bytes:
-    """Serialize a :class:`JupyterMessage` for the legacy default Jupyter WebSocket protocol.
-
-    When ``msg.buffers`` is empty, returns a UTF-8 JSON string.
-    When ``msg.buffers`` is non-empty, returns Jupyter's legacy big-endian ``uint32``
-    binary framing (``nbufs = len(buffers) + 1`` followed by ``nbufs`` offsets).
-    """
-    envelope: dict[str, Any] = {
-        "channel": msg.channel,
-        "header": msg.header,
-        "parent_header": msg.parent_header,
-        "metadata": msg.metadata,
-        "content": msg.content,
-    }
-    if not msg.buffers:
-        envelope["buffers"] = []
-        return json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
-
-    json_bytes = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    parts = [json_bytes, *(bytes(b) for b in msg.buffers)]
-    nbufs = len(parts)
-    offset = 4 * (1 + nbufs)
-    offsets: list[int] = []
-    for part in parts:
-        offsets.append(offset)
-        offset += len(part)
-
-    prefix = struct.pack(f"!{1 + nbufs}I", nbufs, *offsets)
-    return b"".join([prefix, *parts])
-
-
-def decode_ws_json(payload: str | bytes) -> JupyterMessage:
-    """Deserialize a legacy Jupyter WebSocket text JSON or big-endian binary frame."""
-    buffers: tuple[bytes, ...] = ()
-    if isinstance(payload, (bytes, bytearray, memoryview)):
-        data = bytes(payload)
-        if len(data) < 8:
-            raise WireProtocolError("Truncated legacy binary WebSocket frame")
-        (nbufs,) = struct.unpack_from("!I", data, 0)
-        if nbufs < 1:
-            raise WireProtocolError(f"Invalid legacy binary WebSocket buffer count: {nbufs}")
-        table_end = 4 * (1 + nbufs)
-        if len(data) < table_end:
-            raise WireProtocolError("Truncated legacy binary WebSocket offset table")
-        offsets = list(struct.unpack_from(f"!{nbufs}I", data, 4))
-        offsets.append(len(data))
-        if offsets[0] < table_end or offsets[-1] > len(data):
-            raise WireProtocolError("Legacy binary WebSocket offsets out of bounds")
-        for prev, curr in itertools.pairwise(offsets):
-            if curr < prev:
-                raise WireProtocolError("Legacy binary WebSocket offsets are not monotonic")
-        envelope = _decode_json_dict(data[offsets[0] : offsets[1]], "envelope")
-        buffers = tuple(data[start:end] for start, end in itertools.pairwise(offsets[1:]))
-    elif isinstance(payload, str):
-        envelope = _decode_json_dict(payload, "envelope")
-    else:
-        raise WireProtocolError(f"Unsupported WebSocket payload type: {type(payload).__name__}")
-
-    channel = envelope.get("channel")
-    if not isinstance(channel, str):
-        raise WireProtocolError("Missing or non-string 'channel' in WebSocket JSON message")
-
-    for section in ("header", "parent_header", "metadata", "content"):
-        val = envelope.get(section)
-        if not isinstance(val, dict):
-            raise WireProtocolError(f"Missing or non-object {section!r} in WebSocket JSON message")
-
-    return JupyterMessage(
-        channel=channel,
-        header=envelope["header"],
-        parent_header=envelope["parent_header"],
-        metadata=envelope["metadata"],
-        content=envelope["content"],
-        buffers=buffers,
-    )
-
-
-def encode_ws_message(msg: JupyterMessage, *, subprotocol: str | None) -> str | bytes:
-    """Encode a message using WebSocket v1 binary framing if negotiated, else legacy JSON."""
-    if subprotocol == WS_V1_SUBPROTOCOL:
-        return encode_ws_v1(msg)
-    return encode_ws_json(msg)
+def encode_ws_message(msg: JupyterMessage, *, subprotocol: str | None) -> bytes:
+    """Encode a negotiated Jupyter Server v1 binary message."""
+    if subprotocol != WS_V1_SUBPROTOCOL:
+        raise WireProtocolError("Jupyter Server must negotiate WebSocket v1")
+    return encode_ws_v1(msg)
 
 
 def decode_ws_message(payload: str | bytes, *, subprotocol: str | None) -> JupyterMessage:
-    """Decode a WebSocket frame according to the negotiated subprotocol."""
-    if subprotocol == WS_V1_SUBPROTOCOL:
-        if isinstance(payload, str):
-            return decode_ws_json(payload)
-        return decode_ws_v1(payload)
-    return decode_ws_json(payload)
+    """Decode a negotiated Jupyter Server v1 binary message."""
+    if subprotocol != WS_V1_SUBPROTOCOL or isinstance(payload, str):
+        raise WireProtocolError("Expected a negotiated WebSocket v1 binary frame")
+    return decode_ws_v1(payload)

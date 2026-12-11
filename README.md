@@ -2,7 +2,7 @@
 
 Official Jupyter ecosystem extension (`KernelProvisionerBase` + Jupyter Server v2 + JupyterLab 4) for [RSIBox](https://rsibox.ai) GPU sandboxes.
 
-Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or `papermill` directly against remote RSIBox GPU sandboxes over **a single multiplexed authenticated WebSocket** (`wss://<tunnel_host>/api/kernels/{id}/channels`) — with zero browser redirects, zero hardcoded domains, and automatic kernelspec discovery.
+Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or `papermill` directly against remote RSIBox GPU sandboxes over **a single multiplexed authenticated WebSocket** through the SDK’s authenticated direct node connection — with zero browser redirects, zero hardcoded domains, and automatic kernelspec discovery.
 
 ## Features
 
@@ -10,8 +10,8 @@ Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or
   - `rsibox-provisioner` (`jupyter_client.kernel_provisioners` entry point)
   - `RSIBox GPU (Python 3)` and `RSIBox CPU (Python 3)` kernelspecs
   - `rsibox_jupyter` Jupyter Server v2 extension (`/rsibox/*`)
-- **Single-WebSocket local ZMQ bridge**: Bridges 5 local loopback ZMQ sockets (`shell`, `iopub`, `stdin`, `control`, `hb`) to 1 authenticated remote `wss://` channel using `v1.kernel.websocket.jupyter.org` binary framing (with automatic JSON fallback), `30s` WebSocket keepalive pings, local heartbeat responses, and exponential-backoff auto-reconnect across Wi-Fi blips or laptop sleep without dropping GPU VRAM.
-- **Powered by the official `rsibox` Python SDK**: Uses [`rsibox`](https://github.com/BakeLab/rsibox_sdk) (`RsiboxClient`) directly with zero CLI subprocess shell-outs. Automatically inherits `RSIBOX_API_KEY`, `RSIBOX_API_URL`, `RSIBOX_PROJECT`, and saved `rsibox login` / `rsibox project use` credentials, provisions TLS ingress tunnels, and bootstraps a headless `jupyter-server` inside the sandbox (idempotently reusing running servers and tokens on re-attach). Secret tokens are sent strictly via `Authorization: token <token>` headers and redacted from errors and logs.
+- **Single-WebSocket local ZMQ bridge**: Bridges 5 local loopback ZMQ sockets (`shell`, `iopub`, `stdin`, `control`, `hb`) to 1 authenticated remote `wss://` channel using `v1.kernel.websocket.jupyter.org` binary framing (WebSocket v1 required), `30s` WebSocket keepalive pings, local heartbeat responses, and exponential-backoff auto-reconnect across Wi-Fi blips or laptop sleep without dropping GPU VRAM.
+- **Powered by the official `rsibox` Python SDK**: Uses [`rsibox`](https://github.com/BakeLab/rsibox_sdk) (`RsiboxClient`) directly with zero CLI subprocess shell-outs. Automatically inherits `RSIBOX_API_KEY`, `RSIBOX_API_URL`, `RSIBOX_PROJECT`, and saved `rsibox login` / `rsibox project use` credentials, opens a renewable direct connection to the node, and bootstraps a headless `jupyter-server` inside the sandbox (idempotently reusing running servers and tokens on re-attach). Secret tokens are sent strictly via `Authorization: token <token>` headers and redacted from errors and logs.
 - **Safe sandbox lifecycle**: Shutting down a kernel only terminates the remote kernel (`DELETE /api/kernels/{id}`) and leaves your sandbox and files intact unless `auto_stop_on_shutdown=True` is explicitly configured.
 - **Universal fallback**: Includes `python -m rsibox_jupyter.launcher -f {connection_file}` for frontends that invoke `kernel.json` `argv` directly.
 - **IPython magics**: `%rsibox_push`, `%rsibox_pull`, and `%rsibox_gpu` backed directly by the `rsibox` Python SDK.
@@ -116,3 +116,22 @@ uv run --no-sync pytest -q
 
 CI checks Python 3.11 and 3.14, builds the JupyterLab extension, and builds the Python
 package. Tests use local mock services and do not require a live RSIBox account.
+
+### Direct node connections
+
+The node must run the direct-port-enabled BB release and advertise a reachable
+`port_connect` TLS endpoint. The SDK pins the node certificate using the
+authenticated CP response. Data travels directly between this Jupyter client
+and the node; the gateway and CP only authorize and renew access. LAN, VPN or
+public routing must already allow that connection.
+
+Jupyter no longer requests public ingress or waits for a tunnel domain. Its
+HTTP/WebSocket client connects through an SDK-owned loopback forward to the
+guest Jupyter Server. Each kernel owns its forward, and shutdown, failed launch
+and restart close it. Closing a notebook leaves the sandbox running unless
+automatic sandbox shutdown is explicitly enabled.
+
+SDK leases renew automatically; an expired login still requires signing in again.
+Only Jupyter Server 2 and its WebSocket v1 protocol are supported. The old
+`allow_cidrs` connect parameter is rejected because this connection uses scoped
+authorization rather than a public ingress allow-list.
