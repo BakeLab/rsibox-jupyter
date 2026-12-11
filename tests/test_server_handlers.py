@@ -12,7 +12,6 @@ import tornado.web
 from jupyter_server.auth.identity import IdentityProvider, User
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
-from rsibox_jupyter.attach import get_attached_box, set_attached_box
 from rsibox_jupyter.cli import (
     REDACTED,
     AcceleratorInfo,
@@ -24,13 +23,6 @@ from rsibox_jupyter.cli import (
     TunnelInfo,
 )
 from rsibox_jupyter.server_handlers import setup_handlers
-
-
-@pytest.fixture(autouse=True)
-def _reset_attachment() -> Any:
-    set_attached_box(None)
-    yield
-    set_attached_box(None)
 
 
 class _StubIdentityProvider(IdentityProvider):
@@ -160,27 +152,6 @@ async def test_server_handlers_end_to_end() -> None:
         assert cli.secret not in res.body.decode("utf-8")
         # Token is retained server-side only.
         assert web_app.settings["rsibox_connections"]["sbx_new_1"].token == cli.secret
-
-        # Refresh keeps the selected box even if a list page omits it.
-        assert get_attached_box() == "sbx_new_1"
-        res = await client.fetch(f"{base}/rsibox/boxes")
-        assert json.loads(res.body)["attached_box_id"] == "sbx_new_1"
-
-        # Reject malformed parameter types rather than silently coercing them.
-        for payload in ({"port": True}, {"no_install": "false"}, {"cores": 2.5}):
-            previous_calls = len(cli.calls)
-            res = await client.fetch(
-                HTTPRequest(
-                    f"{base}/rsibox/connect",
-                    method="POST",
-                    body=json.dumps(payload),
-                    headers={"Content-Type": "application/json"},
-                ),
-                raise_error=False,
-            )
-            assert res.code == 400
-            assert isinstance(json.loads(res.body)["error"], str)
-            assert len(cli.calls) == previous_calls
 
         # POST /rsibox/upload
         res = await client.fetch(

@@ -21,7 +21,6 @@ from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
 from websockets.typing import Subprotocol
 
-from rsibox_jupyter.attach import set_attached_box
 from rsibox_jupyter.cli import JupyterConnectionInfo, RSIBoxCLI
 from rsibox_jupyter.launcher import run_launcher
 from rsibox_jupyter.provisioner import RSIBoxKernelProvisioner, kernel_api_url
@@ -632,7 +631,8 @@ def test_kernel_api_url_encodes_kernel_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_provisioner_deletes_created_remote_kernel_when_bridge_cannot_connect() -> None:
+@pytest.mark.parametrize("existing", [False, True])
+async def test_failed_launch_only_deletes_kernels_it_created(existing: bool) -> None:
     token = "c" * 64
     ws_server = _ScriptedWSServer(reject_status=HTTPStatus.FORBIDDEN)
     rest_server = MockJupyterRESTServer(token=token, kernel_id="kern-leak")
@@ -641,13 +641,17 @@ async def test_provisioner_deletes_created_remote_kernel_when_bridge_cannot_conn
     conn = JupyterConnectionInfo(
         box_id="sbx_leak", url=rest_server.url, ws_url=ws_server.ws_url, token=token
     )
-    provisioner = RSIBoxKernelProvisioner(cli=FakeCLI(conn), connect_timeout=5.0)
+    provisioner = RSIBoxKernelProvisioner(
+        cli=FakeCLI(conn),
+        connect_timeout=5.0,
+        remote_kernel_id="kern-leak" if existing else "",
+    )
     try:
         kwargs = await provisioner.pre_launch()
         with pytest.raises(BridgeConnectionError):
             await provisioner.launch_kernel(kwargs.get("cmd", []))
-        assert rest_server.created == [{"name": "python3"}]
-        assert rest_server.deleted == ["kern-leak"]
+        assert rest_server.created == ([] if existing else [{"name": "python3"}])
+        assert rest_server.deleted == ([] if existing else ["kern-leak"])
         assert provisioner.active_remote_kernel_id is None
         assert provisioner.has_process is False
     finally:
@@ -684,46 +688,6 @@ async def test_provisioner_reports_dead_kernel_when_remote_kernel_disappears() -
         await ws_server.stop()
         await rest_server.stop()
     assert rest_server.deleted == ["kern-gone"]
-
-
-class _RecordingCLI(FakeCLI):
-    def __init__(self, conn: JupyterConnectionInfo) -> None:
-        super().__init__(conn)
-        self.start_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    async def astart_jupyter(self, *args: Any, **kwargs: Any) -> JupyterConnectionInfo:
-        self.start_calls.append((args, kwargs))
-        return self._conn
-
-
-@pytest.mark.asyncio
-async def test_provisioner_uses_sidebar_attached_box(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Kernels launched after "Attach" / "+ GPU Box" must not provision another sandbox."""
-    monkeypatch.delenv("RSIBOX_JUPYTER_BOX_ID", raising=False)
-    token = "e" * 64
-    rest_server = MockJupyterRESTServer(token=token, kernel_id="kern-attached")
-    await rest_server.start()
-    conn = JupyterConnectionInfo(
-        box_id="sbx_attached", url=rest_server.url, ws_url="ws://127.0.0.1:9", token=token
-    )
-    cli = _RecordingCLI(conn)
-    set_attached_box("sbx_attached")
-    try:
-        provisioner = RSIBoxKernelProvisioner(cli=cli)
-        await provisioner.pre_launch()
-        assert cli.start_calls[0][0] == ("sbx_attached",)
-
-        # Explicit configuration still wins over the sidebar attachment.
-        explicit = RSIBoxKernelProvisioner(cli=cli, box_id="sbx_explicit")
-        await explicit.pre_launch()
-        assert cli.start_calls[1][0] == ("sbx_explicit",)
-        await provisioner.terminate()
-        await explicit.terminate()
-        await provisioner.cleanup()
-        await explicit.cleanup()
-    finally:
-        set_attached_box(None)
-        await rest_server.stop()
 
 
 @pytest.mark.asyncio

@@ -16,7 +16,6 @@ from jupyter_client.connect import KernelConnectionInfo
 from jupyter_client.provisioning.provisioner_base import KernelProvisionerBase
 from traitlets import Bool, Float, Int, Unicode
 
-from rsibox_jupyter.attach import get_attached_box
 from rsibox_jupyter.cli import JupyterConnectionInfo, RSIBoxCLI, redact_secrets
 from rsibox_jupyter.zmq_ws_bridge import ZmqWsBridge, allocate_loopback_ports
 
@@ -110,8 +109,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         if self._conn is not None:
             return self._conn.box_id
         candidate = (self.box_id or os.environ.get("RSIBOX_JUPYTER_BOX_ID") or "").strip()
-        # Fall back to the sandbox the JupyterLab sidebar attached to in this server.
-        return candidate or get_attached_box()
+        return candidate or None
 
     def _effective_auto_stop(self) -> bool:
         return bool(self.auto_stop_on_shutdown) or env_bool("RSIBOX_JUPYTER_AUTO_STOP")

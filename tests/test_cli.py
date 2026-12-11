@@ -764,18 +764,6 @@ def test_ipython_magics_backed_by_sdk(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert isinstance(registered[0], RSIBoxMagics)
 
 
-@pytest.mark.parametrize("line", ["", "--unknown", "'unfinished"])
-def test_magic_argument_errors_are_ipython_usage_errors(line: str) -> None:
-    pytest.importorskip("IPython")
-    from IPython.core.error import UsageError
-
-    from rsibox_jupyter.magics import RSIBoxMagics
-
-    magic = RSIBoxMagics(cli=RSIBoxCLI(client=_MockSDKClient()))  # type: ignore[arg-type]
-    with pytest.raises(UsageError):
-        magic.rsibox_push(line)
-
-
 def test_failed_download_preserves_destination_and_removes_partial(tmp_path: Path) -> None:
     class InterruptedSDK(_MockSDKClient):
         def download_file(

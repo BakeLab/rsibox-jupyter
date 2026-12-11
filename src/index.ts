@@ -17,7 +17,6 @@ interface IBoxRecord {
 
 interface IBoxesResponse {
   boxes: IBoxRecord[];
-  attachedBoxId: string | null;
 }
 
 interface IConnectResponse {
@@ -72,7 +71,7 @@ function parseBoxesResponse(data: unknown): IBoxesResponse {
       boxes.push(box);
     }
   }
-  return { boxes, attachedBoxId: optString(data, 'attached_box_id') ?? null };
+  return { boxes };
 }
 
 function parseConnectResponse(data: unknown): IConnectResponse {
@@ -282,10 +281,11 @@ class RSIBoxSidebarWidget extends Widget {
     try {
       const data = parseBoxesResponse(await requestAPI('rsibox/boxes'));
       this.boxes = data.boxes;
-      // The server owns the attachment (it routes RSIBox kernels to that box),
-      // so adopt its view; this also restores the state after a page reload.
-      if (data.attachedBoxId !== this.attachedBoxId) {
-        this.attachedBoxId = data.attachedBoxId;
+      if (
+        this.attachedBoxId &&
+        !this.boxes.some(box => box.id === this.attachedBoxId)
+      ) {
+        this.attachedBoxId = null;
         this.attachedRegion = null;
       }
       this.renderBoxes(this.boxes);
