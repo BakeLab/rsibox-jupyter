@@ -33,7 +33,12 @@ if [ "$INSTALL_MODE" != "auto" ] && [ "$INSTALL_MODE" != "no-install" ]; then
   exit 1
 fi
 
-STATE_DIR="/run/rsibox-jupyter"
+# Overridable only so the test-suite can run this script unprivileged.
+STATE_DIR="${RSIBOX_JUPYTER_STATE_DIR:-/run/rsibox-jupyter}"
+REUSE_ATTEMPTS="${RSIBOX_JUPYTER_REUSE_ATTEMPTS:-15}"
+case "$REUSE_ATTEMPTS" in
+  ''|*[!0-9]*) REUSE_ATTEMPTS=15 ;;
+esac
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
 
@@ -83,14 +88,44 @@ except Exception:
   return 1
 }
 
+# True if the jupyter-server recorded in PID_FILE is still running.
+server_alive() {
+  [ -r "$PID_FILE" ] || return 1
+  old_pid="$(tr -cd '0-9' < "$PID_FILE")"
+  [ -n "$old_pid" ] || return 1
+  kill -0 "$old_pid" 2>/dev/null || return 1
+  if [ -r "/proc/$old_pid/cmdline" ]; then
+    # Guard against PID reuse by an unrelated process.
+    tr '\000' ' ' < "/proc/$old_pid/cmdline" | grep -q jupyter || return 1
+  fi
+  return 0
+}
+
 # Idempotent re-attach: reuse an existing healthy jupyter-server and its token
 # without interrupting running kernels or GPU memory allocations.
 if [ -r "$TOKEN_FILE" ]; then
   EXISTING_TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
-  if valid_hex_token "$EXISTING_TOKEN" && check_health "$EXISTING_TOKEN"; then
-    mkdir -p "$WORKSPACE"
-    printf '\nRSIBOX_JUPYTER_READY {"token":"%s","reused":true}\n' "$EXISTING_TOKEN"
-    exit 0
+  if valid_hex_token "$EXISTING_TOKEN"; then
+    REUSE_TRIES=0
+    while :; do
+      if check_health "$EXISTING_TOKEN"; then
+        mkdir -p "$WORKSPACE"
+        printf '\nRSIBOX_JUPYTER_READY {"token":"%s","reused":true}\n' "$EXISTING_TOKEN"
+        exit 0
+      fi
+      # A dead server can be replaced. A live but busy/unresponsive one must not be:
+      # rotating the token file would lock every client out of it for good, and a
+      # second server could not bind the port anyway.
+      if ! server_alive; then
+        break
+      fi
+      REUSE_TRIES=$((REUSE_TRIES + 1))
+      if [ "$REUSE_TRIES" -ge "$REUSE_ATTEMPTS" ]; then
+        echo "jupyter-server (pid $old_pid) on 127.0.0.1:${PORT} is running but not responding; not replacing it. Retry later or stop that process." >&2
+        exit 1
+      fi
+      sleep 1
+    done
   fi
 fi
 

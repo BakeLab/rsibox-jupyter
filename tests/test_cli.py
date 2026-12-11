@@ -760,3 +760,27 @@ def test_ipython_magics_backed_by_sdk(monkeypatch: pytest.MonkeyPatch, tmp_path:
     load_ipython_extension(DummyIPython())
     assert len(registered) == 1
     assert isinstance(registered[0], RSIBoxMagics)
+
+
+@pytest.mark.parametrize("line", ["", "--unknown", "'unfinished"])
+def test_magic_argument_errors_are_ipython_usage_errors(line: str) -> None:
+    from IPython.core.error import UsageError
+
+    magic = RSIBoxMagics(cli=RSIBoxCLI(client=_MockSDKClient()))  # type: ignore[arg-type]
+    with pytest.raises(UsageError):
+        magic.rsibox_push(line)
+
+
+def test_failed_download_preserves_destination_and_removes_partial(tmp_path: Path) -> None:
+    class InterruptedSDK(_MockSDKClient):
+        def download_file(self, sandbox_id: str, path: str, out: BinaryIO) -> Any:
+            out.write(b"partial")
+            raise KeyboardInterrupt
+
+    dest = tmp_path / "data.bin"
+    dest.write_bytes(b"original")
+    cli = RSIBoxCLI(client=InterruptedSDK())  # type: ignore[arg-type]
+    with pytest.raises(KeyboardInterrupt):
+        cli.download_file("sbx_1", "/data.bin", dest)
+    assert dest.read_bytes() == b"original"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["data.bin"]

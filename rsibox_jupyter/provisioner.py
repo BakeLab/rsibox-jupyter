@@ -9,22 +9,29 @@ import os
 import secrets
 import signal
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from jupyter_client.provisioning.provisioner_base import KernelProvisionerBase
 from traitlets import Bool, Float, Int, Unicode
 
+from rsibox_jupyter.attach import get_attached_box
 from rsibox_jupyter.cli import JupyterConnectionInfo, RSIBoxCLI, redact_secrets
 from rsibox_jupyter.zmq_ws_bridge import ZmqWsBridge, allocate_loopback_ports
 
 logger = logging.getLogger(__name__)
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
+def env_bool(name: str, *, default: bool = False) -> bool:
     raw = os.environ.get(name)
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def kernel_api_url(base_url: str, kernel_id: str, suffix: str = "") -> str:
+    """Build ``{base}/api/kernels/{id}{suffix}`` with the kernel ID safely path-encoded."""
+    return f"{base_url.rstrip('/')}/api/kernels/{quote(kernel_id, safe='')}{suffix}"
 
 
 class RSIBoxKernelProvisioner(KernelProvisionerBase):
@@ -62,6 +69,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         self._cli = cli
         self._conn: JupyterConnectionInfo | None = None
         self._active_remote_kernel_id: str | None = None
+        self._created_remote_kernel = False
         self._bridge: ZmqWsBridge | None = None
         self._http: httpx.AsyncClient | None = None
         self._exit_code: int | None = None
@@ -101,24 +109,23 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         if self._conn is not None:
             return self._conn.box_id
         candidate = (self.box_id or os.environ.get("RSIBOX_JUPYTER_BOX_ID") or "").strip()
-        return candidate or None
+        # Fall back to the sandbox the JupyterLab sidebar attached to in this server.
+        return candidate or get_attached_box()
 
     def _effective_auto_stop(self) -> bool:
-        return bool(self.auto_stop_on_shutdown) or _env_bool("RSIBOX_JUPYTER_AUTO_STOP", False)
+        return bool(self.auto_stop_on_shutdown) or env_bool("RSIBOX_JUPYTER_AUTO_STOP")
 
-    async def _ensure_remote_kernel(self, conn: JupyterConnectionInfo) -> str:
+    async def _ensure_remote_kernel(self, conn: JupyterConnectionInfo) -> tuple[str, bool]:
+        """Return ``(kernel_id, created)`` for the remote kernel this provisioner drives."""
         http = self._get_http()
         headers = conn.auth_headers()
         requested_id = (
             self.remote_kernel_id or os.environ.get("RSIBOX_JUPYTER_KERNEL_ID") or ""
         ).strip()
         if requested_id:
-            resp = await http.get(
-                f"{conn.url}/api/kernels/{requested_id}",
-                headers=headers,
-            )
+            resp = await http.get(kernel_api_url(conn.url, requested_id), headers=headers)
             if resp.status_code == 200:
-                return requested_id
+                return requested_id, False
 
         resp = await http.post(
             f"{conn.url}/api/kernels",
@@ -133,11 +140,15 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
                     (conn.token,),
                 )
             )
-        payload = resp.json()
-        kernel_id = str(payload.get("id", "")).strip()
+        kernel_id = kernel_id_from_response(resp)
         if not kernel_id:
             raise RuntimeError(f"Remote Jupyter server returned no kernel ID for box {conn.box_id}")
-        return kernel_id
+        return kernel_id, True
+
+    async def _delete_remote_kernel(self, conn: JupyterConnectionInfo, kernel_id: str) -> None:
+        http = self._get_http()
+        with contextlib.suppress(httpx.HTTPError):
+            await http.delete(kernel_api_url(conn.url, kernel_id), headers=conn.auth_headers())
 
     def _finalize_env(self, env: dict[str, str]) -> None:
         if self.kernel_spec is not None:
@@ -174,7 +185,10 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             )
 
         self._conn = conn
-        self._active_remote_kernel_id = await self._ensure_remote_kernel(conn)
+        (
+            self._active_remote_kernel_id,
+            self._created_remote_kernel,
+        ) = await self._ensure_remote_kernel(conn)
         self._exit_code = None
 
         shell_p, iopub_p, stdin_p, control_p, hb_p = allocate_loopback_ports(5, "127.0.0.1")
@@ -222,8 +236,8 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         if self._conn is None or self._active_remote_kernel_id is None:
             raise RuntimeError("pre_launch() must be called before launch_kernel()")
 
-        ws_channels_url = (
-            f"{self._conn.ws_url.rstrip('/')}/api/kernels/{self._active_remote_kernel_id}/channels"
+        ws_channels_url = kernel_api_url(
+            self._conn.ws_url, self._active_remote_kernel_id, "/channels"
         )
         bridge = ZmqWsBridge(
             connection_info=self.connection_info,
@@ -235,12 +249,18 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             reconnect_base_delay=self.reconnect_base_delay,
             reconnect_max_delay=self.reconnect_max_delay,
         )
-        self.connection_info = await bridge.start()
         try:
+            self.connection_info = await bridge.start()
             async with asyncio.timeout(self.connect_timeout):
                 await bridge.wait_connected()
-        except Exception:
+        except BaseException:
             await bridge.stop()
+            # Don't leak a remote kernel (and its GPU memory) that nothing will ever
+            # connect to; a pre-existing kernel we merely re-attached to is left alone.
+            if self._created_remote_kernel:
+                await self._delete_remote_kernel(self._conn, self._active_remote_kernel_id)
+            self._active_remote_kernel_id = None
+            self._created_remote_kernel = False
             raise
 
         self._bridge = bridge
@@ -250,6 +270,10 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
     async def poll(self) -> int | None:
         if self.has_process:
             return None
+        if self._exit_code is None and self._bridge is not None and self._bridge.fatal_error:
+            # The remote kernel is gone for good; report a non-zero exit so the
+            # kernel restarter / UI notice instead of hanging on a dead kernel.
+            return 1
         return 0 if self._exit_code is None else self._exit_code
 
     async def wait(self) -> int | None:
@@ -270,7 +294,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
                 return
             http = self._get_http()
             resp = await http.post(
-                f"{self._conn.url}/api/kernels/{self._active_remote_kernel_id}/interrupt",
+                kernel_api_url(self._conn.url, self._active_remote_kernel_id, "/interrupt"),
                 headers=self._conn.auth_headers(),
             )
             if resp.status_code >= 400 and resp.status_code != 404:
@@ -301,14 +325,10 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         conn = self._conn
         kernel_id = self._active_remote_kernel_id
         self._active_remote_kernel_id = None
+        self._created_remote_kernel = False
 
         if conn is not None and kernel_id is not None:
-            http = self._get_http()
-            with contextlib.suppress(httpx.HTTPError):
-                await http.delete(
-                    f"{conn.url}/api/kernels/{kernel_id}",
-                    headers=conn.auth_headers(),
-                )
+            await self._delete_remote_kernel(conn, kernel_id)
 
         # Non-destructive to sandbox by default; only stop sandbox if explicitly opted in.
         if conn is not None and not restart and self._effective_auto_stop():
@@ -345,3 +365,14 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             self.remote_kernel_id = str(provisioner_info["remote_kernel_id"])
         if provisioner_info.get("region"):
             self.region = str(provisioner_info["region"])
+
+
+def kernel_id_from_response(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    kernel_id = payload.get("id")
+    return kernel_id.strip() if isinstance(kernel_id, str) else ""

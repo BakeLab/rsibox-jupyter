@@ -11,7 +11,7 @@ Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or
   - `RSIBox GPU (Python 3)` and `RSIBox CPU (Python 3)` kernelspecs
   - `rsibox_jupyter` Jupyter Server v2 extension (`/rsibox/*`)
 - **Single-WebSocket local ZMQ bridge**: Bridges 5 local loopback ZMQ sockets (`shell`, `iopub`, `stdin`, `control`, `hb`) to 1 authenticated remote `wss://` channel using `v1.kernel.websocket.jupyter.org` binary framing (with automatic JSON fallback), `30s` WebSocket keepalive pings, local heartbeat responses, and exponential-backoff auto-reconnect across Wi-Fi blips or laptop sleep without dropping GPU VRAM.
-- **Powered by the official `rsibox` Python SDK**: Uses [`rsibox`](https://github.com/BakeLab/inf_rsibox_sdk) (`RsiboxClient`) directly with zero CLI subprocess shell-outs. Automatically inherits `RSIBOX_API_KEY`, `RSIBOX_API_URL`, `RSIBOX_PROJECT`, and saved `rsibox login` / `rsibox project use` credentials, provisions TLS ingress tunnels, and bootstraps a headless `jupyter-server` inside the sandbox (idempotently reusing running servers and tokens on re-attach). Secret tokens are sent strictly via `Authorization: token <token>` headers and redacted from errors and logs.
+- **Powered by the official `rsibox` Python SDK**: Uses [`rsibox`](https://github.com/BakeLab/rsibox_sdk) (`RsiboxClient`) directly with zero CLI subprocess shell-outs. Automatically inherits `RSIBOX_API_KEY`, `RSIBOX_API_URL`, `RSIBOX_PROJECT`, and saved `rsibox login` / `rsibox project use` credentials, provisions TLS ingress tunnels, and bootstraps a headless `jupyter-server` inside the sandbox (idempotently reusing running servers and tokens on re-attach). Secret tokens are sent strictly via `Authorization: token <token>` headers and redacted from errors and logs.
 - **Safe sandbox lifecycle**: Shutting down a kernel only terminates the remote kernel (`DELETE /api/kernels/{id}`) and leaves your sandbox and files intact unless `auto_stop_on_shutdown=True` is explicitly configured.
 - **Universal fallback**: Includes `python -m rsibox_jupyter.launcher -f {connection_file}` for frontends that invoke `kernel.json` `argv` directly.
 - **IPython magics**: `%rsibox_push`, `%rsibox_pull`, and `%rsibox_gpu` backed directly by the `rsibox` Python SDK.
@@ -19,7 +19,7 @@ Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or
 ## Requirements
 
 - Python **3.11+** (works across Python 3.11 / 3.12 / 3.13 / 3.14 `conda` and `venv` Jupyter installations)
-- RSIBox credentials via `RSIBOX_API_KEY` (and optional `RSIBOX_PROJECT` / `RSIBOX_API_URL`) or a saved [`rsibox login`](https://github.com/BakeLab/inf_rsibox_sdk) session
+- RSIBox credentials via `RSIBOX_API_KEY` (and optional `RSIBOX_PROJECT` / `RSIBOX_API_URL`) or a saved [`rsibox login`](https://github.com/BakeLab/rsibox_sdk) session
 
 ## Installation
 
@@ -100,3 +100,19 @@ uv build
 ## License
 
 Apache-2.0
+
+## Development checks
+
+Use Node.js 24 and Python 3.11 or newer. Install the locked development dependencies
+with `npm ci` and `uv sync --frozen --extra dev`, then run:
+
+```sh
+npm run lint
+npm run typecheck
+uv run --no-sync ruff check .
+uv run --no-sync mypy
+uv run --no-sync pytest -q
+```
+
+CI checks Python 3.11 and 3.14, builds the JupyterLab extension, and builds the Python
+package. Tests use local mock services and do not require a live RSIBox account.
