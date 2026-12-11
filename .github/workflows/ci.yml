@@ -13,6 +13,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  arch-bootstrap:
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    steps:
+      - uses: actions/checkout@v4
+      - run: pacman -Sy --needed --noconfirm -- python
+      - run: /usr/bin/python tests/integration/test_arch_bootstrap.py
+        env:
+          RSIBOX_TEST_ARCH_BOOTSTRAP: '1'
   python:
     runs-on: ubuntu-latest
     strategy:

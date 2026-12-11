@@ -1,5 +1,5 @@
 #!/bin/sh
-# Headless Jupyter server bootstrap executed inside a Linux Box as root.
+# Headless Jupyter server bootstrap executed inside an Arch Linux Box as root.
 # No local credentials are forwarded; authentication uses a 256-bit hex token
 # stored atomically in a 0600 file and passed to jupyter-server via JUPYTER_TOKEN.
 set -eu
@@ -94,69 +94,28 @@ if [ -r "$TOKEN_FILE" ]; then
   fi
 fi
 
-VENV_DIR="/opt/rsibox-jupyter/venv"
-SERVER_MODE=""
-SERVER_BIN=""
+# Use the guest's package repositories and system Python, like package-set.
+if [ ! -f /etc/arch-release ] || ! command -v pacman >/dev/null 2>&1; then
+  echo "Jupyter bootstrap requires an Arch Linux Box" >&2
+  exit 1
+fi
 
-find_jupyter() {
-  if [ -x "$VENV_DIR/bin/python" ] && [ -x "$VENV_DIR/bin/jupyter-server" ] &&
-     "$VENV_DIR/bin/python" -c 'import jupyter_server, ipykernel' >/dev/null 2>&1; then
-    SERVER_MODE="bin"
-    SERVER_BIN="$VENV_DIR/bin/jupyter-server"
-    return 0
-  fi
-  if command -v jupyter-server >/dev/null 2>&1; then
-    cand="$(command -v jupyter-server)"
-    cand_dir="$(dirname "$cand")"
-    if [ -x "$cand_dir/python" ] && "$cand_dir/python" -c 'import jupyter_server, ipykernel' >/dev/null 2>&1; then
-      SERVER_MODE="bin"
-      SERVER_BIN="$cand"
-      return 0
-    fi
-    if [ -x "$cand_dir/python3" ] && "$cand_dir/python3" -c 'import jupyter_server, ipykernel' >/dev/null 2>&1; then
-      SERVER_MODE="bin"
-      SERVER_BIN="$cand"
-      return 0
-    fi
-    if command -v python3 >/dev/null 2>&1 && python3 -c 'import jupyter_server, ipykernel' >/dev/null 2>&1; then
-      SERVER_MODE="bin"
-      SERVER_BIN="$cand"
-      return 0
-    fi
-  fi
-  if command -v python3 >/dev/null 2>&1 &&
-     python3 -c 'import jupyter_server, ipykernel' >/dev/null 2>&1; then
-    SERVER_MODE="module"
-    SERVER_BIN="$(command -v python3)"
-    return 0
-  fi
-  return 1
+system_jupyter_ready() {
+  pacman -Q jupyter-server python-ipykernel >/dev/null 2>&1 &&
+    /usr/bin/python -c 'import jupyter_server, ipykernel' >/dev/null 2>&1
 }
 
-if ! find_jupyter; then
+if ! system_jupyter_ready; then
   if [ "$INSTALL_MODE" = "no-install" ]; then
-    echo "jupyter-server and ipykernel are not installed in this Box; rerun without no_install to install them automatically" >&2
+    echo "Arch packages jupyter-server and python-ipykernel are required; rerun without no_install to install them" >&2
     exit 1
   fi
-  echo "Installing jupyter-server and ipykernel..." >&2
-  mkdir -p "$(dirname "$VENV_DIR")"
-  if command -v uv >/dev/null 2>&1; then
-    uv venv "$VENV_DIR" >&2
-    uv pip install --python "$VENV_DIR/bin/python" jupyter-server ipykernel >&2
-  elif command -v python3 >/dev/null 2>&1; then
-    if python3 -m venv "$VENV_DIR" >&2 2>/dev/null; then
-      "$VENV_DIR/bin/pip" install --no-cache-dir jupyter-server ipykernel >&2
-    elif command -v pip3 >/dev/null 2>&1; then
-      pip3 install --break-system-packages --no-cache-dir jupyter-server ipykernel >&2
-    else
-      python3 -m pip install --break-system-packages --no-cache-dir jupyter-server ipykernel >&2
-    fi
-  else
-    echo "Neither uv nor python3 is installed in this Box; cannot install jupyter-server" >&2
-    exit 1
-  fi
-  if ! find_jupyter; then
-    echo "jupyter-server and ipykernel installation completed, but jupyter-server could not be located" >&2
+  echo "Installing Arch packages jupyter-server and python-ipykernel..." >&2
+  # Refresh metadata and install only these packages and their dependencies.
+  pacman -Sy --noconfirm >&2
+  pacman -S --needed --noconfirm -- jupyter-server python-ipykernel >&2
+  if ! system_jupyter_ready; then
+    echo "Arch Jupyter packages are installed, but system Python cannot import them" >&2
     exit 1
   fi
 fi
@@ -181,17 +140,14 @@ mkdir -p "$WORKSPACE"
 chmod 600 "$LOG_FILE"
 
 launch_server() {
-  if [ "$SERVER_MODE" = "bin" ]; then
-    set -- "$SERVER_BIN"
-  else
-    set -- "$SERVER_BIN" -m jupyter_server
-  fi
+  set -- /usr/bin/python -m jupyter_server
   set -- "$@" \
     --ServerApp.ip=127.0.0.1 \
     "--ServerApp.port=$PORT" \
     --ServerApp.port_retries=0 \
     --ServerApp.open_browser=False \
     --ServerApp.allow_remote_access=True \
+    --ServerApp.allow_root=True \
     --ServerApp.websocket_ping_interval=30000 \
     "--ServerApp.root_dir=$WORKSPACE" \
     --ServerApp.disable_check_xsrf=False
