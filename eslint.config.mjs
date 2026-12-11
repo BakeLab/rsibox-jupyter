@@ -7,6 +7,9 @@ export default defineConfig(
   {
     ignores: [
       'lib/**',
+      '.venv/**',
+      'dist/**',
+      'build/**',
       'node_modules/**',
       'rsibox_jupyter/labextension/**',
       'style/**',
