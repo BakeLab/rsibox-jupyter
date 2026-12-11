@@ -45,7 +45,7 @@ dependencies = [
     "jupyter-client>=8.6.0",
     "jupyter-server>=2.14.0,<3",
     "pyzmq>=26.0.0",
-    "rsibox @ git+https://github.com/BakeLab/rsibox_sdk.git@2e50a880dc65f427a353dae3ce7aaa657916e26d#subdirectory=python",
+    "rsibox @ git+https://github.com/BakeLab/rsibox_sdk.git@40266b7f4f9ee4a7a8d419d79c3745b8fbabc220#subdirectory=python",
     "traitlets>=5.14.0",
     "websockets>=13.0",
 ]

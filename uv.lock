@@ -1948,7 +1948,7 @@ wheels = [
 [[package]]
 name = "rsibox"
 version = "1.4.0"
-source = { git = "https://github.com/BakeLab/rsibox_sdk.git?subdirectory=python&rev=2e50a880dc65f427a353dae3ce7aaa657916e26d#2e50a880dc65f427a353dae3ce7aaa657916e26d" }
+source = { git = "https://github.com/BakeLab/rsibox_sdk.git?subdirectory=python&rev=40266b7f4f9ee4a7a8d419d79c3745b8fbabc220#40266b7f4f9ee4a7a8d419d79c3745b8fbabc220" }
 
 [[package]]
 name = "rsibox-jupyter"
@@ -1987,7 +1987,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "pyzmq", specifier = ">=26.0.0" },
-    { name = "rsibox", git = "https://github.com/BakeLab/rsibox_sdk.git?subdirectory=python&rev=2e50a880dc65f427a353dae3ce7aaa657916e26d" },
+    { name = "rsibox", git = "https://github.com/BakeLab/rsibox_sdk.git?subdirectory=python&rev=40266b7f4f9ee4a7a8d419d79c3745b8fbabc220" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.15.0" },
     { name = "traitlets", specifier = ">=5.14.0" },
     { name = "websockets", specifier = ">=13.0" },

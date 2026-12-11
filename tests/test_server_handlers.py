@@ -23,7 +23,6 @@ from rsibox_jupyter.cli import (
     OfferInfo,
     RSIBoxCLI,
     RSIBoxCLIError,
-    TunnelInfo,
 )
 from rsibox_jupyter.provisioner import RSIBoxKernelProvisioner
 from rsibox_jupyter.server_handlers import setup_handlers
@@ -73,7 +72,6 @@ class _FakeCLI(RSIBoxCLI):
                 project_id="proj_1",
                 region="us-west-2",
                 accelerator=AcceleratorInfo(model="H100", count=1, gpu_class="cuda"),
-                tunnels=(TunnelInfo(port=8888, host="abc.tunnel.test"),),
             )
         ]
 
@@ -99,7 +97,6 @@ class _FakeCLI(RSIBoxCLI):
             url="https://abc.tunnel.test",
             ws_url="wss://abc.tunnel.test",
             token=self.secret,
-            tunnel_host="abc.tunnel.test",
             port=8888,
             region="us-west-2",
             workspace="/root/workspace",
@@ -170,8 +167,9 @@ async def test_server_handlers_end_to_end(
         assert conn_payload["region"] == "us-west-2"
         assert "token" not in conn_payload
         assert cli.secret not in res.body.decode("utf-8")
-        # Token is retained server-side only.
-        assert web_app.settings["rsibox_connections"]["sbx_new_1"].token == cli.secret
+        assert "rsibox_connections" not in web_app.settings
+        assert "url" not in conn_payload
+        assert "ws_url" not in conn_payload
 
         # A second attach must not overwrite the first notebook's target.
         res = await client.fetch(
@@ -294,18 +292,18 @@ async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
         )
         assert res.code == 400
 
-        # Valid list allow_cidrs -> forwarded to astart_jupyter
+        # Removed security settings must be rejected, never silently ignored.
         res = await client.fetch(
             HTTPRequest(
                 f"{base}/rsibox/connect",
                 method="POST",
                 body=json.dumps({"accelerator": "class=cuda:1", "allow_cidrs": ["10.0.0.0/8"]}),
                 headers={"Content-Type": "application/json"},
-            )
+            ),
+            raise_error=False,
         )
-        assert res.code == 200
-        _, (_, kwargs) = cli.calls[-1]
-        assert kwargs["allow_cidrs"] == ["10.0.0.0/8"]
+        assert res.code == 400
+        assert not cli.calls
     finally:
         client.close()
         server.stop()

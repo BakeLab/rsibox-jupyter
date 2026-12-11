@@ -154,6 +154,17 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             super()._finalize_env(env)
 
     async def pre_launch(self, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return await self._pre_launch(**kwargs)
+        except BaseException:
+            if self._conn is not None and self._created_remote_kernel and self._active_remote_kernel_id:
+                await self._delete_remote_kernel(self._conn, self._active_remote_kernel_id)
+            self._active_remote_kernel_id = None
+            self._created_remote_kernel = False
+            await self.cleanup()
+            raise
+
+    async def _pre_launch(self, **kwargs: Any) -> dict[str, Any]:
         """Attach/create RSIBox sandbox, start remote kernel, and reserve local ZMQ ports."""
         cli = self._get_cli()
         target_box_id = self._effective_box_id()
@@ -263,6 +274,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
                 await self._delete_remote_kernel(self._conn, self._active_remote_kernel_id)
             self._active_remote_kernel_id = None
             self._created_remote_kernel = False
+            await self.cleanup()
             raise
 
         self._bridge = bridge
@@ -329,13 +341,15 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         self._active_remote_kernel_id = None
         self._created_remote_kernel = False
 
-        if conn is not None and kernel_id is not None:
-            await self._delete_remote_kernel(conn, kernel_id)
+        try:
+            if conn is not None and kernel_id is not None:
+                await self._delete_remote_kernel(conn, kernel_id)
 
-        # Non-destructive to sandbox by default; only stop sandbox if explicitly opted in.
-        if conn is not None and not restart and self._effective_auto_stop():
-            await self._get_cli().astop_box(conn.box_id)
-            self._conn = None
+            # Non-destructive to sandbox by default; only stop sandbox if explicitly opted in.
+            if conn is not None and not restart and self._effective_auto_stop():
+                await self._get_cli().astop_box(conn.box_id)
+        finally:
+            await self._close_connection()
 
     async def terminate(self, restart: bool = False) -> None:
         await self._shutdown_remote(restart=restart)
@@ -347,10 +361,17 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         if self._bridge is not None:
             await self._bridge.stop()
             self._bridge = None
-        if not restart and self._http is not None:
+        if self._http is not None:
             await self._http.aclose()
             self._http = None
+        await self._close_connection()
         self._exit_code = 0
+
+    async def _close_connection(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            self.box_id = conn.box_id
+            await conn.aclose()
 
     async def get_provisioner_info(self) -> dict[str, Any]:
         info = await super().get_provisioner_info()

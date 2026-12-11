@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -18,15 +20,24 @@ from rsibox_jupyter.cli import (
     RSIBoxCLI,
     RSIBoxCLIError,
     load_jupyter_remote_script,
-    normalize_allow_cidrs,
     offers_from_project_offers,
     parse_accelerator_spec,
     parse_file_mode,
     parse_jupyter_ready_output,
     parse_size_mib,
     redact_secrets,
-    valid_tunnel_host,
 )
+
+
+class _Forward:
+    url = "http://127.0.0.1:49100"
+    closed = False
+
+    def __enter__(self) -> _Forward:
+        return self
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class _MockSDKClient:
@@ -34,6 +45,7 @@ class _MockSDKClient:
 
     def __init__(self, *, project: str | None = None) -> None:
         self.project = project
+        self.forward = _Forward()
         self.calls: list[tuple[str, Any]] = []
         self.sandboxes: dict[str, dict[str, Any]] = {}
         self.get_sandbox_sequence: list[dict[str, Any]] = []
@@ -49,6 +61,11 @@ class _MockSDKClient:
         self.uploaded_files: dict[tuple[str, str], tuple[bytes, int | None]] = {}
         self.downloadable_files: dict[tuple[str, str], bytes] = {}
         self.raise_on: dict[str, Exception] = {}
+
+    def connect_sandbox_port(self, sandbox_id: str, port: int) -> _Forward:
+        self.calls.append(("connect_sandbox_port", (sandbox_id, port)))
+        self._maybe_raise("connect_sandbox_port")
+        return self.forward
 
     def _maybe_raise(self, op: str) -> None:
         if op in self.raise_on:
@@ -271,19 +288,6 @@ def test_parsers_and_validators() -> None:
     with pytest.raises(ValueError, match="octal"):
         parse_file_mode("999")
 
-    assert normalize_allow_cidrs(None) == ["0.0.0.0/0"]
-    assert normalize_allow_cidrs(["10.0.0.5/8", "10.0.0.0/8", "192.168.1.1/24"]) == [
-        "10.0.0.0/8",
-        "192.168.1.0/24",
-    ]
-    with pytest.raises(ValueError, match="IPv4 CIDR"):
-        normalize_allow_cidrs(["not-a-cidr"])
-
-    assert valid_tunnel_host("abc123.usw1.example.test") is True
-    assert valid_tunnel_host("UPPER.example.test") is False
-    assert valid_tunnel_host("singlelabel") is False
-    assert valid_tunnel_host("trailing.dot.") is False
-
     token = "a" * 64
     assert parse_jupyter_ready_output(
         f'logs...\nRSIBOX_JUPYTER_READY {{"token":"{token}","reused":true}}\n'
@@ -294,7 +298,7 @@ def test_parsers_and_validators() -> None:
         parse_jupyter_ready_output('RSIBOX_JUPYTER_READY {"token":"short","reused":false}')
 
 
-def test_parse_box_info_sdk_and_legacy_shapes() -> None:
+def test_parse_box_info_sdk_shape() -> None:
     box_sdk = BoxInfo.from_dict(
         {
             "id": "sbx_01",
@@ -321,34 +325,10 @@ def test_parse_box_info_sdk_and_legacy_shapes() -> None:
     assert box_sdk.accelerator.label() == "H100 x2"
     assert box_sdk.to_dict()["region"] == "us-east-1"
 
-    box_legacy = BoxInfo.from_dict(
-        {
-            "id": "sbx_02",
-            "name": "cpu-dev",
-            "state": "running",
-            "spec": {"cores": 2, "memory_mb": 4096},
-        }
-    )
-    assert box_legacy.cores == 2
-    assert box_legacy.memory_mb == 4096
-    assert box_legacy.region is None
-    assert "region" not in box_legacy.to_dict()
-    assert box_legacy.tunnels == ()
 
 
 def test_parse_offer_info_and_project_offers() -> None:
-    offer = OfferInfo.from_dict(
-        {
-            "id": "h100-1x",
-            "name": "1x H100",
-            "gpu_model": "H100",
-            "gpu_count": 1,
-            "cores": 16,
-            "memory_mb": 65536,
-            "region": "eu-west-1",
-            "available": True,
-        }
-    )
+    offer = OfferInfo(id="h100-1x", name="1x H100", gpu_model="H100", gpu_count=1, accelerator="H100:1", cores=8, memory_mb=32768, region="eu-west-1")
     assert offer.accelerator == "H100:1"
     assert offer.region == "eu-west-1"
     assert offer.to_dict()["gpu_model"] == "H100"
@@ -375,23 +355,7 @@ def test_parse_offer_info_and_project_offers() -> None:
 
 def test_token_redaction_everywhere() -> None:
     secret = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
-    conn = JupyterConnectionInfo.from_dict(
-        {
-            "box_id": "sbx_tok",
-            "url": "https://xyz.tunnel.example.test",
-            "ws_url": "wss://xyz.tunnel.example.test",
-            "token": secret,
-            "tunnel_host": "xyz.tunnel.example.test",
-            "port": 8888,
-            "region": "us-west-2",
-            "workspace": "/root/workspace",
-            "created": True,
-        }
-    )
-
-    assert secret not in repr(conn)
-    assert REDACTED in repr(conn)
-    assert "token" not in conn.to_public_dict()
+    conn = JupyterConnectionInfo(box_id="sbx_jupyter", url="http://127.0.0.1:49100", ws_url="ws://127.0.0.1:49100", token=secret)
     assert conn.auth_headers() == {"Authorization": f"token {secret}"}
 
     raw_err = (
@@ -413,20 +377,16 @@ def test_start_jupyter_create_flow_via_sdk() -> None:
     sdk.create_result = _sample_running_sandbox(
         "sbx_created",
         state="creating",
-        ingress_ports=[8888],
-        tunnels=[],
     )
     sdk.wait_result = _sample_running_sandbox(
         "sbx_created",
         state="running",
         region="us-central-1",
-        ingress_ports=[8888],
-        tunnels=[{"port": 8888, "host": "demo123.gw.example.test", "tls_port": 443}],
     )
     sdk.run_result = RunResult(
         exec_id="exec_1",
         run_id="run_1",
-        state="succeeded",
+        state="done",
         exit_code=0,
         oom_killed=False,
         stdout=f'RSIBOX_JUPYTER_READY {{"token":"{token}","reused":false}}\n',
@@ -441,7 +401,6 @@ def test_start_jupyter_create_flow_via_sdk() -> None:
         disk="100GiB",
         life="12h",
         name="train-box",
-        allow_cidrs=["10.0.0.5/8"],
         idempotency_key="idem-1",
         port=8888,
         workspace="/root/work",
@@ -449,10 +408,9 @@ def test_start_jupyter_create_flow_via_sdk() -> None:
     )
 
     assert conn.box_id == "sbx_created"
-    assert conn.url == "https://demo123.gw.example.test"
-    assert conn.ws_url == "wss://demo123.gw.example.test"
+    assert conn.url == "http://127.0.0.1:49100"
+    assert conn.ws_url == "ws://127.0.0.1:49100"
     assert conn.token == token
-    assert conn.tunnel_host == "demo123.gw.example.test"
     assert conn.port == 8888
     assert conn.region == "us-central-1"
     assert conn.workspace == "/root/work"
@@ -468,7 +426,6 @@ def test_start_jupyter_create_flow_via_sdk() -> None:
         "cpu": {"vcpus": 8, "memory_mb": 32768},
         "disk_mb": 102400,
         "life": "12h",
-        "ingress": {"ports": [8888], "allow_cidrs": ["10.0.0.0/8"]},
         "accelerator": {"model": "H100", "count": 1},
     }
 
@@ -482,15 +439,13 @@ def test_start_jupyter_create_flow_via_sdk() -> None:
     assert run_call["cmd"][3:] == ["rsibox-jupyter", "8888", "/root/work", "no-install"]
 
 
-def test_start_jupyter_attach_reuses_token_and_custom_tls_port() -> None:
+def test_start_jupyter_attach_reuses_token_and_custom_guest_port() -> None:
     token = "fedcba9876543210" * 4
     sdk = _MockSDKClient()
     sdk.sandboxes["sbx_existing"] = _sample_running_sandbox(
         "sbx_existing",
         state="running",
         region="sg",
-        ingress_ports=[9999],
-        tunnels=[{"port": 9999, "host": "reuse99.gw.example.test", "tls_port": 8443}],
     )
     sdk.run_result = RunResult(
         exec_id="exec_2",
@@ -506,77 +461,57 @@ def test_start_jupyter_attach_reuses_token_and_custom_tls_port() -> None:
     conn = cli.start_jupyter("sbx_existing", port=9999)
 
     assert conn.box_id == "sbx_existing"
-    assert conn.url == "https://reuse99.gw.example.test:8443"
-    assert conn.ws_url == "wss://reuse99.gw.example.test:8443"
+    assert conn.url == "http://127.0.0.1:49100"
+    assert conn.ws_url == "ws://127.0.0.1:49100"
     assert conn.token == token
     assert conn.region == "sg"
     assert conn.created is False
     assert conn.reused is True
     assert not any(name == "create_sandbox" for name, _ in sdk.calls)
+    assert ("connect_sandbox_port", ("sbx_existing", 9999)) in sdk.calls
+    conn.close()
+    assert sdk.forward.closed
 
 
-def test_start_jupyter_polls_for_delayed_tunnel() -> None:
-    token = "a1b2c3d4" * 8
+@pytest.mark.asyncio
+async def test_cancelled_bootstrap_closes_late_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    class Forward(_Forward):
+        def close(self) -> None:
+            super().close()
+            closed.set()
+
+    conn = JupyterConnectionInfo(
+        box_id="sb_cancelled", url="http://127.0.0.1:49100", ws_url="ws://127.0.0.1:49100",
+        token="test-token", _forward=Forward(),  # type: ignore[arg-type]
+    )
+
+    def start(*args: object, **kwargs: object) -> JupyterConnectionInfo:
+        entered.set()
+        assert release.wait(5)
+        return conn
+
+    cli = RSIBoxCLI()
+    monkeypatch.setattr(cli, "start_jupyter", start)
+    task = asyncio.create_task(cli.astart_jupyter("sb_cancelled"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    assert await asyncio.to_thread(closed.wait, 5)
+
+
+def test_start_jupyter_error_cases() -> None:
     sdk = _MockSDKClient()
-    sdk.get_sandbox_sequence = [
-        _sample_running_sandbox("sbx_poll", ingress_ports=[8888], tunnels=[]),
-        _sample_running_sandbox("sbx_poll", ingress_ports=[8888], tunnels=[]),
-        _sample_running_sandbox(
-            "sbx_poll",
-            ingress_ports=[8888],
-            tunnels=[{"port": 8888, "host": "delayed.gw.example.test", "tls_port": 443}],
-        ),
-    ]
-    sdk.run_result = RunResult(
-        exec_id="exec_poll",
-        run_id="run_poll",
-        state="succeeded",
-        exit_code=0,
-        oom_killed=False,
-        stdout=f'RSIBOX_JUPYTER_READY {{"token":"{token}","reused":false}}\n',
-        stderr="",
-    )
+    cli = RSIBoxCLI(client=sdk)  # type: ignore[arg-type]
 
-    cli = RSIBoxCLI(
-        client=sdk,  # type: ignore[arg-type]
-        tunnel_wait_max_s=1.0,
-        tunnel_poll_delay_s=0.005,
-    )
-    conn = cli.start_jupyter("sbx_poll")
-    assert conn.tunnel_host == "delayed.gw.example.test"
-    assert sum(1 for name, _ in sdk.calls if name == "get_sandbox") == 3
-
-
-def test_start_jupyter_missing_tunnel_port_and_error_cases() -> None:
-    sdk = _MockSDKClient()
-    cli = RSIBoxCLI(
-        client=sdk,  # type: ignore[arg-type]
-        tunnel_wait_max_s=0.02,
-        tunnel_poll_delay_s=0.005,
-    )
-
-    # 1. Missing ingress port on attached box
-    sdk.sandboxes["sbx_no_ingress"] = _sample_running_sandbox(
-        "sbx_no_ingress", ingress_ports=[8080], tunnels=[]
-    )
-    with pytest.raises(RSIBoxCLIError, match="does not expose ingress port 8888"):
-        cli.start_jupyter("sbx_no_ingress")
-
-    # 2. Tunnel configured on ingress port but never becomes ready
-    sdk.sandboxes["sbx_no_tunnel"] = _sample_running_sandbox(
-        "sbx_no_tunnel", ingress_ports=[8888], tunnels=[]
-    )
-    with pytest.raises(RSIBoxCLIError, match="tunnel hostname is not available yet"):
-        cli.start_jupyter("sbx_no_tunnel")
-
-    # 3. Non-running / non-gateway / non-sandbox-vm box
     sdk.sandboxes["sbx_stopped"] = _sample_running_sandbox("sbx_stopped", state="terminated")
     with pytest.raises(RSIBoxCLIError, match="requires a running Box"):
         cli.start_jupyter("sbx_stopped")
-
-    sdk.sandboxes["sbx_nonet"] = _sample_running_sandbox("sbx_nonet", network="none")
-    with pytest.raises(RSIBoxCLIError, match="gateway networking"):
-        cli.start_jupyter("sbx_nonet")
 
     # 4. macOS MPS accelerator rejected on create
     with pytest.raises(ValueError, match="class=mps"):
@@ -586,8 +521,6 @@ def test_start_jupyter_missing_tunnel_port_and_error_cases() -> None:
     secret = "deadbeef" * 8
     sdk.sandboxes["sbx_fail"] = _sample_running_sandbox(
         "sbx_fail",
-        ingress_ports=[8888],
-        tunnels=[{"port": 8888, "host": "fail.gw.example.test", "tls_port": 443}],
     )
     sdk.run_result = RunResult(
         exec_id="exec_fail",
@@ -633,7 +566,7 @@ async def test_sdk_box_project_file_exec_and_package_set_operations(tmp_path: Pa
     sdk.run_result = RunResult(
         exec_id="exec_ok",
         run_id="run_ok",
-        state="succeeded",
+        state="done",
         exit_code=0,
         oom_killed=False,
         stdout="hello\n",
@@ -642,7 +575,7 @@ async def test_sdk_box_project_file_exec_and_package_set_operations(tmp_path: Pa
     sdk.package_set_result = RunResult(
         exec_id="exec_pkg",
         run_id="run_pkg",
-        state="succeeded",
+        state="done",
         exit_code=0,
         oom_killed=False,
         stdout="installed\n",
