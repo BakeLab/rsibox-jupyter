@@ -22,8 +22,64 @@ interface IBoxesResponse {
 interface IConnectResponse {
   box_id: string;
   region?: string;
-  created?: boolean;
-  workspace?: string;
+}
+
+type JsonObject = Record<string, unknown>;
+
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function optString(obj: JsonObject, key: string): string | undefined {
+  const value = obj[key];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function optNumber(obj: JsonObject, key: string): number | undefined {
+  const value = obj[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** Validate one server box record; malformed entries are dropped, not rendered. */
+function parseBoxRecord(value: unknown): IBoxRecord | null {
+  if (!isObject(value)) {
+    return null;
+  }
+  const id = optString(value, 'id');
+  if (id === undefined) {
+    return null;
+  }
+  return {
+    id,
+    name: optString(value, 'name') ?? '',
+    state: optString(value, 'state') ?? 'unknown',
+    region: optString(value, 'region'),
+    gpu_label: optString(value, 'gpu_label'),
+    cores: optNumber(value, 'cores'),
+    memory_mb: optNumber(value, 'memory_mb')
+  };
+}
+
+function parseBoxesResponse(data: unknown): IBoxesResponse {
+  if (!isObject(data) || !Array.isArray(data.boxes)) {
+    throw new Error('Unexpected response from /rsibox/boxes');
+  }
+  const boxes: IBoxRecord[] = [];
+  for (const item of data.boxes as unknown[]) {
+    const box = parseBoxRecord(item);
+    if (box !== null) {
+      boxes.push(box);
+    }
+  }
+  return { boxes };
+}
+
+function parseConnectResponse(data: unknown): IConnectResponse {
+  const boxId = isObject(data) ? optString(data, 'box_id') : undefined;
+  if (!isObject(data) || boxId === undefined) {
+    throw new Error('Unexpected response from /rsibox/connect');
+  }
+  return { box_id: boxId, region: optString(data, 'region') };
 }
 
 type StatusTone = 'idle' | 'attached' | 'busy' | 'error';
@@ -68,10 +124,10 @@ function formatResources(box: IBoxRecord): string {
   return parts.join(' · ');
 }
 
-async function requestAPI<T>(
+async function requestAPI(
   endPoint: string,
   init: RequestInit = {}
-): Promise<T> {
+): Promise<unknown> {
   const settings = ServerConnection.makeSettings();
   const url = `${settings.baseUrl.replace(/\/$/, '')}/${endPoint.replace(/^\//, '')}`;
   const response = await ServerConnection.makeRequest(url, init, settings);
@@ -79,19 +135,20 @@ async function requestAPI<T>(
   let data: unknown = {};
   if (raw.length > 0) {
     try {
-      data = JSON.parse(raw);
+      data = JSON.parse(raw) as unknown;
     } catch {
-      data = { message: raw };
+      data = {};
     }
   }
   if (!response.ok) {
-    const errMsg =
-      typeof data === 'object' && data !== null && 'error' in data
-        ? String((data as { error: unknown }).error)
-        : `Request failed with status ${response.status}`;
-    throw new Error(errMsg);
+    // `/rsibox/*` handlers report `error`; Jupyter Server's APIHandler reports
+    // `message` (e.g. for 400/403 raised via tornado.web.HTTPError).
+    const detail = isObject(data)
+      ? (optString(data, 'error') ?? optString(data, 'message'))
+      : undefined;
+    throw new Error(detail ?? `Request failed with status ${response.status}`);
   }
-  return data as T;
+  return data;
 }
 
 class RSIBoxSidebarWidget extends Widget {
@@ -222,8 +279,8 @@ class RSIBoxSidebarWidget extends Widget {
     }
     this.setBusy(true, 'Loading sandboxes…');
     try {
-      const data = await requestAPI<IBoxesResponse>('rsibox/boxes');
-      this.boxes = data.boxes ?? [];
+      const data = parseBoxesResponse(await requestAPI('rsibox/boxes'));
+      this.boxes = data.boxes;
       if (
         this.attachedBoxId &&
         !this.boxes.some(box => box.id === this.attachedBoxId)
@@ -257,10 +314,12 @@ class RSIBoxSidebarWidget extends Widget {
       } else if (accelerator) {
         body.accelerator = accelerator;
       }
-      const res = await requestAPI<IConnectResponse>('rsibox/connect', {
-        method: 'POST',
-        body: JSON.stringify(body)
-      });
+      const res = parseConnectResponse(
+        await requestAPI('rsibox/connect', {
+          method: 'POST',
+          body: JSON.stringify(body)
+        })
+      );
       this.attachedBoxId = res.box_id;
       this.attachedRegion = res.region ?? null;
       this.setBusy(false);

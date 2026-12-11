@@ -60,7 +60,7 @@ class _FakeCLI(RSIBoxCLI):
             )
         ]
 
-    async def alist_offers(self) -> list[OfferInfo]:
+    async def alist_offers(self, project: str | None = None) -> list[OfferInfo]:
         self.calls.append(("list_offers", None))
         return [
             OfferInfo(

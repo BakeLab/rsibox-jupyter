@@ -23,7 +23,7 @@ from websockets.typing import Subprotocol
 
 from rsibox_jupyter.cli import JupyterConnectionInfo, RSIBoxCLI
 from rsibox_jupyter.launcher import run_launcher
-from rsibox_jupyter.provisioner import RSIBoxKernelProvisioner
+from rsibox_jupyter.provisioner import RSIBoxKernelProvisioner, kernel_api_url
 from rsibox_jupyter.wire import (
     WS_V1_SUBPROTOCOL,
     JupyterMessage,
@@ -32,7 +32,11 @@ from rsibox_jupyter.wire import (
     message_to_zmq_frames,
     zmq_frames_to_message,
 )
-from rsibox_jupyter.zmq_ws_bridge import allocate_loopback_ports
+from rsibox_jupyter.zmq_ws_bridge import (
+    BridgeConnectionError,
+    ZmqWsBridge,
+    allocate_loopback_ports,
+)
 
 
 @dataclass
@@ -339,7 +343,8 @@ async def test_provisioner_end_to_end_execute_interrupt_reconnect_and_shutdown()
         assert provisioner.bridge is not None
         assert provisioner.bridge.negotiated_subprotocol == WS_V1_SUBPROTOCOL
 
-        key = info["key"]
+        raw_key: str | bytes = info["key"]
+        key = raw_key.encode() if isinstance(raw_key, str) else raw_key
         ip = info["ip"]
         shell_sock.connect(f"tcp://{ip}:{info['shell_port']}")
         iopub_sock.setsockopt(zmq.SUBSCRIBE, b"")
@@ -511,5 +516,222 @@ async def test_fallback_launcher_reads_connection_file(tmp_path: Path) -> None:
     finally:
         hb_sock.close(linger=0)
         ctx.term()
+        await ws_server.stop()
+        await rest_server.stop()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for bridge / provisioner / launcher lifecycle bugs.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ScriptedWSServer:
+    """WebSocket server that rejects handshakes with ``reject_status`` or closes at once."""
+
+    reject_status: HTTPStatus | None = None
+    accept_first: int = 0
+    connects: int = 0
+    handshakes: int = 0
+    port: int = 0
+    _server: Any = None
+
+    def _process_request(self, connection: ServerConnection, request: Request) -> Response | None:
+        self.handshakes += 1
+        if self.reject_status is not None and self.handshakes > self.accept_first:
+            return connection.respond(self.reject_status, "rejected\n")
+        return None
+
+    async def _handler(self, ws: ServerConnection) -> None:
+        self.connects += 1
+        await ws.close(code=1000, reason="clean close")
+
+    async def start(self) -> None:
+        self._server = await serve(
+            self._handler,
+            "127.0.0.1",
+            0,
+            subprotocols=[Subprotocol(WS_V1_SUBPROTOCOL)],
+            process_request=self._process_request,
+        )
+        self.port = int(next(iter(self._server.sockets)).getsockname()[1])
+
+    @property
+    def ws_url(self) -> str:
+        return f"ws://127.0.0.1:{self.port}"
+
+    async def stop(self) -> None:
+        self._server.close()
+        await self._server.wait_closed()
+
+
+def _bridge_conn_info() -> dict[str, Any]:
+    return {"ip": "127.0.0.1", "transport": "tcp", "key": b"k", "signature_scheme": "hmac-sha256"}
+
+
+@pytest.mark.asyncio
+async def test_bridge_backs_off_after_clean_remote_close() -> None:
+    """A remote that accepts then closes cleanly must not cause a hot reconnect loop."""
+    server = _ScriptedWSServer()
+    await server.start()
+    bridge = ZmqWsBridge(
+        connection_info=_bridge_conn_info(),
+        ws_url=f"{server.ws_url}/api/kernels/k/channels",
+        token="t" * 64,
+        reconnect_base_delay=0.1,
+        reconnect_max_delay=5.0,
+    )
+    try:
+        await bridge.start()
+        await asyncio.sleep(0.6)
+        # Backoff 0.1 + 0.2 + 0.4 s allows at most ~3-4 connections in 0.6 s; the old
+        # code reconnected immediately after every clean close (hundreds of times).
+        assert 1 <= server.connects <= 4
+        assert bridge.is_running
+    finally:
+        await bridge.stop()
+        await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND])
+async def test_bridge_gives_up_on_fatal_handshake_status(status: HTTPStatus) -> None:
+    """Bad token / deleted kernel: fail fast instead of retrying forever."""
+    server = _ScriptedWSServer(reject_status=status)
+    await server.start()
+    bridge = ZmqWsBridge(
+        connection_info=_bridge_conn_info(),
+        ws_url=f"{server.ws_url}/api/kernels/k/channels",
+        token="secret-token-value-0123456789",
+        reconnect_base_delay=0.01,
+    )
+    try:
+        await bridge.start()
+        with pytest.raises(BridgeConnectionError) as exc_info:
+            async with asyncio.timeout(3.0):
+                await bridge.wait_connected()
+        assert str(int(status)) in str(exc_info.value)
+        assert "secret-token-value" not in str(exc_info.value)
+        assert bridge.fatal_error is not None
+        assert bridge.is_running is False
+        assert server.handshakes == 1
+    finally:
+        await bridge.stop()
+        await server.stop()
+    assert bridge._sockets == {}
+
+
+def test_kernel_api_url_encodes_kernel_id() -> None:
+    assert kernel_api_url("https://h/", "abc-123", "/channels") == (
+        "https://h/api/kernels/abc-123/channels"
+    )
+    assert kernel_api_url("https://h", "../../api/status") == (
+        "https://h/api/kernels/..%2F..%2Fapi%2Fstatus"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_failed_launch_only_deletes_kernels_it_created(existing: bool) -> None:
+    token = "c" * 64
+    ws_server = _ScriptedWSServer(reject_status=HTTPStatus.FORBIDDEN)
+    rest_server = MockJupyterRESTServer(token=token, kernel_id="kern-leak")
+    await ws_server.start()
+    await rest_server.start()
+    conn = JupyterConnectionInfo(
+        box_id="sbx_leak", url=rest_server.url, ws_url=ws_server.ws_url, token=token
+    )
+    provisioner = RSIBoxKernelProvisioner(
+        cli=FakeCLI(conn),
+        connect_timeout=5.0,
+        remote_kernel_id="kern-leak" if existing else "",
+    )
+    try:
+        kwargs = await provisioner.pre_launch()
+        with pytest.raises(BridgeConnectionError):
+            await provisioner.launch_kernel(kwargs.get("cmd", []))
+        assert rest_server.created == ([] if existing else [{"name": "python3"}])
+        assert rest_server.deleted == ([] if existing else ["kern-leak"])
+        assert provisioner.active_remote_kernel_id is None
+        assert provisioner.has_process is False
+    finally:
+        await provisioner.cleanup()
+        await ws_server.stop()
+        await rest_server.stop()
+
+
+@pytest.mark.asyncio
+async def test_provisioner_reports_dead_kernel_when_remote_kernel_disappears() -> None:
+    token = "d" * 64
+    # First handshake succeeds (then the remote closes), every later one is a 404.
+    ws_server = _ScriptedWSServer(reject_status=HTTPStatus.NOT_FOUND, accept_first=1)
+    rest_server = MockJupyterRESTServer(token=token, kernel_id="kern-gone")
+    await ws_server.start()
+    await rest_server.start()
+    conn = JupyterConnectionInfo(
+        box_id="sbx_gone", url=rest_server.url, ws_url=ws_server.ws_url, token=token
+    )
+    provisioner = RSIBoxKernelProvisioner(
+        cli=FakeCLI(conn), reconnect_base_delay=0.01, reconnect_max_delay=0.05
+    )
+    try:
+        kwargs = await provisioner.pre_launch()
+        await provisioner.launch_kernel(kwargs.get("cmd", []))
+        for _ in range(100):
+            if await provisioner.poll() is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert await provisioner.poll() == 1
+    finally:
+        await provisioner.terminate()
+        await provisioner.cleanup()
+        await ws_server.stop()
+        await rest_server.stop()
+    assert rest_server.deleted == ["kern-gone"]
+
+
+@pytest.mark.asyncio
+async def test_launcher_cleans_up_when_bridge_cannot_connect(tmp_path: Path) -> None:
+    token = "f" * 64
+    ws_server = _ScriptedWSServer(reject_status=HTTPStatus.FORBIDDEN)
+    rest_server = MockJupyterRESTServer(token=token, kernel_id="kern-launch-fail")
+    await ws_server.start()
+    await rest_server.start()
+    ports = allocate_loopback_ports(5, "127.0.0.1")
+    conn_file = tmp_path / "kernel.json"
+    conn_file.write_text(
+        json.dumps(
+            {
+                "ip": "127.0.0.1",
+                "transport": "tcp",
+                "shell_port": ports[0],
+                "iopub_port": ports[1],
+                "stdin_port": ports[2],
+                "control_port": ports[3],
+                "hb_port": ports[4],
+                "signature_scheme": "hmac-sha256",
+                "key": "k",
+            }
+        ),
+        encoding="utf-8",
+    )
+    conn = JupyterConnectionInfo(
+        box_id="sbx_lf", url=rest_server.url, ws_url=ws_server.ws_url, token=token
+    )
+    try:
+        with pytest.raises(BridgeConnectionError):
+            await run_launcher(conn_file, cli=FakeCLI(conn), connect_timeout=5.0)
+        assert rest_server.deleted == ["kern-launch-fail"]
+        # Local ZMQ ports were released.
+        ctx = zmq.Context()
+        try:
+            for port in ports:
+                sock = ctx.socket(zmq.ROUTER)
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.bind(f"tcp://127.0.0.1:{port}")
+                sock.close()
+        finally:
+            ctx.term()
+    finally:
         await ws_server.stop()
         await rest_server.stop()
