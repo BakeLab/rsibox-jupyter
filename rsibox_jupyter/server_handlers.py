@@ -39,7 +39,7 @@ class _RSIBoxBaseHandler(APIHandler):
 
     def _write_cli_error(self, exc: RSIBoxCLIError) -> None:
         self.set_status(502)
-        self.finish(json.dumps({"error": redact_secrets(str(exc))}))
+        _ = self.finish(json.dumps({"error": redact_secrets(str(exc))}))
 
 
 class BoxesHandler(_RSIBoxBaseHandler):
@@ -62,7 +62,7 @@ class BoxesHandler(_RSIBoxBaseHandler):
             self._write_cli_error(exc)
             return
 
-        self.finish(json.dumps({"boxes": [box.to_dict() for box in boxes]}))
+        _ = self.finish(json.dumps({"boxes": [box.to_dict() for box in boxes]}))
 
 
 class OffersHandler(_RSIBoxBaseHandler):
@@ -76,7 +76,7 @@ class OffersHandler(_RSIBoxBaseHandler):
             self._write_cli_error(exc)
             return
 
-        self.finish(json.dumps({"offers": [offer.to_dict() for offer in offers]}))
+        _ = self.finish(json.dumps({"offers": [offer.to_dict() for offer in offers]}))
 
 
 class ConnectHandler(_RSIBoxBaseHandler):
@@ -127,7 +127,7 @@ class ConnectHandler(_RSIBoxBaseHandler):
             "rsibox_connections", {}
         )
         connections[conn.box_id] = conn
-        self.finish(json.dumps(conn.to_public_dict()))
+        _ = self.finish(json.dumps(conn.to_public_dict()))
 
 
 class UploadHandler(_RSIBoxBaseHandler):
@@ -153,7 +153,7 @@ class UploadHandler(_RSIBoxBaseHandler):
             self._write_cli_error(exc)
             return
 
-        self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
+        _ = self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
 
 
 class DownloadHandler(_RSIBoxBaseHandler):
@@ -174,7 +174,7 @@ class DownloadHandler(_RSIBoxBaseHandler):
             self._write_cli_error(exc)
             return
 
-        self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
+        _ = self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
 
 
 def setup_handlers(web_app: Any, *, cli: RSIBoxCLI | None = None) -> None:

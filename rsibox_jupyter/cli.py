@@ -17,7 +17,7 @@ import urllib.error
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 from rsibox import ExecWaitTimeout, RsiboxAPIError, RsiboxClient, RunResult, upload_local_file
 
@@ -384,8 +384,10 @@ class BoxInfo:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> BoxInfo:
-        spec = data.get("spec") if isinstance(data.get("spec"), Mapping) else {}
-        cpu = spec.get("cpu") if isinstance(spec.get("cpu"), Mapping) else {}
+        raw_spec = data.get("spec")
+        spec = raw_spec if isinstance(raw_spec, Mapping) else {}
+        raw_cpu = spec.get("cpu")
+        cpu = raw_cpu if isinstance(raw_cpu, Mapping) else {}
         raw_accel = spec.get("accelerator") or data.get("accelerator")
         accelerator: AcceleratorInfo | None = None
         if isinstance(raw_accel, Mapping):
@@ -515,8 +517,10 @@ def offers_from_project_offers(payload: Mapping[str, Any]) -> list[OfferInfo]:
         if isinstance(val, list):
             return [OfferInfo.from_dict(item) for item in val if isinstance(item, Mapping)]
 
-    gpus = payload.get("gpus") if isinstance(payload.get("gpus"), Mapping) else {}
-    limits = payload.get("limits") if isinstance(payload.get("limits"), Mapping) else {}
+    raw_gpus = payload.get("gpus")
+    gpus = raw_gpus if isinstance(raw_gpus, Mapping) else {}
+    raw_limits = payload.get("limits")
+    limits = raw_limits if isinstance(raw_limits, Mapping) else {}
     per_gpu_limits = gpus.get("per_gpu_limits")
     first_limit: Mapping[str, Any] = (
         per_gpu_limits[0]
@@ -742,7 +746,8 @@ class RSIBoxCLI:
         state = str(box.get("state", ""))
         if state != "running":
             raise RSIBoxCLIError(f"box is {state}; jupyter requires a running Box")
-        spec = box.get("spec") if isinstance(box.get("spec"), Mapping) else {}
+        raw_spec = box.get("spec")
+        spec = raw_spec if isinstance(raw_spec, Mapping) else {}
         runtime = str(spec.get("runtime", ""))
         if runtime != "sandbox-vm":
             raise RSIBoxCLIError("jupyter requires a Linux sandbox-vm Box")
@@ -776,7 +781,8 @@ class RSIBoxCLI:
         if found is not None:
             return found, box
 
-        spec = box.get("spec") if isinstance(box.get("spec"), Mapping) else {}
+        raw_spec = box.get("spec")
+        spec = raw_spec if isinstance(raw_spec, Mapping) else {}
         ingress = spec.get("ingress") if isinstance(spec.get("ingress"), Mapping) else None
         ingress_ports = ingress.get("ports") if isinstance(ingress, Mapping) else None
         box_id = str(box.get("id", ""))
@@ -956,7 +962,9 @@ class RSIBoxCLI:
         source: str,
         destination: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
-        default_name = posixpath.basename(source.rstrip("/")) or "download"
+        default_name = posixpath.basename(source.rstrip("/"))
+        if default_name in {"", ".", ".."}:
+            default_name = "download"
         dest_path = Path(destination) if destination else Path(default_name)
         if dest_path.is_dir():
             dest_path = dest_path / default_name
@@ -966,12 +974,10 @@ class RSIBoxCLI:
         try:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
-                dir=dest_path.parent,
-                prefix=".rsibox-download-",
-                delete=False,
+                dir=dest_path.parent, prefix=".rsibox-download-", delete=False
             ) as tmp:
                 tmp_path = Path(tmp.name)
-                receipt = client.download_file(box_id, source, tmp)
+                receipt = client.download_file(box_id, source, cast("BinaryIO", tmp.file))
             os.replace(tmp_path, dest_path)
             tmp_path = None
         except (
@@ -982,10 +988,12 @@ class RSIBoxCLI:
             ValueError,
             RuntimeError,
         ) as exc:
+            raise self._wrap_error(exc) from exc
+        finally:
+            # Also covers KeyboardInterrupt / cancellation: never leave partial files.
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
-            raise self._wrap_error(exc) from exc
 
         return {
             "path": str(dest_path),
@@ -1122,10 +1130,9 @@ class RSIBoxCLI:
 
         client = self._get_client()
         try:
-            if created:
-                assert spec is not None
+            if spec is not None:
                 box: Mapping[str, Any] = client.create_sandbox(
-                    spec,  # type: ignore[arg-type]
+                    spec,
                     name=(name or "").strip() or DEFAULT_JUPYTER_NAME,
                     idempotency_key=idempotency_key or None,
                 )
@@ -1137,8 +1144,7 @@ class RSIBoxCLI:
                         resolved_id,
                         timeout_s=max(float(self.timeout), 300.0),
                     )
-            else:
-                assert box_id is not None
+            elif box_id:
                 box = client.get_sandbox(box_id)
                 resolved_id = str(box.get("id", ""))
                 if resolved_id != box_id:
@@ -1148,6 +1154,8 @@ class RSIBoxCLI:
                         resolved_id,
                         timeout_s=max(float(self.timeout), 300.0),
                     )
+            else:  # pragma: no cover - `created` is defined as `not box_id`
+                raise RSIBoxCLIError("box_id is required to attach to an existing Box")
 
             self._validate_jupyter_box(box)
             tunnel, box = self._resolve_jupyter_tunnel(client, box, effective_port)

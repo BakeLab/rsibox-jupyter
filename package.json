@@ -36,7 +36,9 @@
     "build:lib": "tsc --sourceMap",
     "build:lib:prod": "tsc",
     "clean": "rm -rf lib tsconfig.tsbuildinfo rsibox_jupyter/labextension",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint --max-warnings=0 .",
+    "lint:fix": "eslint --fix ."
   },
   "dependencies": {
     "@jupyterlab/application": "^4.0.0",
@@ -44,8 +46,11 @@
     "@lumino/widgets": "^2.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@jupyterlab/builder": "^4.0.0",
-    "typescript": "~5.7.0"
+    "eslint": "^10.16.0",
+    "typescript": "~5.7.0",
+    "typescript-eslint": "^8.75.0"
   },
   "jupyterlab": {
     "extension": true,
