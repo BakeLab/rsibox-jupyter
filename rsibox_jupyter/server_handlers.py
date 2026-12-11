@@ -1,0 +1,194 @@
+"""Authenticated Jupyter Server v2 REST handlers for RSIBox sandbox management."""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+import tornado.web
+from jupyter_server.base.handlers import APIHandler
+from jupyter_server.utils import url_path_join
+
+from rsibox_jupyter.cli import JupyterConnectionInfo, RSIBoxCLI, RSIBoxCLIError, redact_secrets
+
+
+class _RSIBoxBaseHandler(APIHandler):
+    """Shared base handler providing access to the configured :class:`RSIBoxCLI`."""
+
+    def get_cli(self) -> RSIBoxCLI:
+        cli = self.settings.get("rsibox_cli")
+        if isinstance(cli, RSIBoxCLI):
+            return cli
+        project = os.environ.get("RSIBOX_PROJECT") or None
+        cli = RSIBoxCLI(project=project)
+        self.settings["rsibox_cli"] = cli
+        return cli
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw = self.request.body.decode("utf-8") if self.request.body else "{}"
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError as exc:
+            raise tornado.web.HTTPError(
+                400, reason=f"Invalid JSON request body: {exc.msg}"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise tornado.web.HTTPError(400, reason="Request body must be a JSON object")
+        return payload
+
+    def _write_cli_error(self, exc: RSIBoxCLIError) -> None:
+        self.set_status(502)
+        self.finish(json.dumps({"error": redact_secrets(str(exc))}))
+
+
+class BoxesHandler(_RSIBoxBaseHandler):
+    """``GET /rsibox/boxes`` — list sandboxes in the active RSIBox project."""
+
+    @tornado.web.authenticated
+    async def get(self) -> None:
+        states = self.get_query_arguments("state") or None
+        limit_raw = self.get_query_argument("limit", default=None)
+        limit: int | None = None
+        if limit_raw is not None:
+            try:
+                limit = int(limit_raw)
+            except ValueError as exc:
+                raise tornado.web.HTTPError(400, reason="limit must be an integer") from exc
+
+        try:
+            boxes = await self.get_cli().alist_boxes(states=states, limit=limit)
+        except RSIBoxCLIError as exc:
+            self._write_cli_error(exc)
+            return
+
+        self.finish(json.dumps({"boxes": [box.to_dict() for box in boxes]}))
+
+
+class OffersHandler(_RSIBoxBaseHandler):
+    """``GET /rsibox/offers`` — list available compute/GPU offers for the active project."""
+
+    @tornado.web.authenticated
+    async def get(self) -> None:
+        try:
+            offers = await self.get_cli().alist_offers()
+        except RSIBoxCLIError as exc:
+            self._write_cli_error(exc)
+            return
+
+        self.finish(json.dumps({"offers": [offer.to_dict() for offer in offers]}))
+
+
+class ConnectHandler(_RSIBoxBaseHandler):
+    """``POST /rsibox/connect`` — attach to or create an RSIBox Jupyter sandbox.
+
+    Connection tokens are retained exclusively in server memory and are never
+    returned in HTTP responses to the browser.
+    """
+
+    @tornado.web.authenticated
+    async def post(self) -> None:
+        payload = self._read_json_body()
+        box_id = str(payload.get("box_id", "")).strip() or None
+
+        try:
+            if box_id:
+                conn = await self.get_cli().astart_jupyter(
+                    box_id,
+                    port=int(payload["port"]) if payload.get("port") is not None else None,
+                    workspace=str(payload["workspace"]) if payload.get("workspace") else None,
+                    no_install=bool(payload.get("no_install", False)),
+                )
+            else:
+                raw_cidrs = payload.get("allow_cidrs")
+                if raw_cidrs is not None and not isinstance(raw_cidrs, list):
+                    raise ValueError("allow_cidrs must be a list of IPv4 CIDR strings")
+                allow_cidrs = [str(c) for c in raw_cidrs] if raw_cidrs else None
+                conn = await self.get_cli().astart_jupyter(
+                    accelerator=str(payload["accelerator"]) if payload.get("accelerator") else None,
+                    cores=int(payload["cores"]) if payload.get("cores") is not None else None,
+                    memory=str(payload["memory"]) if payload.get("memory") else None,
+                    disk=str(payload["disk"]) if payload.get("disk") else None,
+                    life=str(payload["life"]) if payload.get("life") else None,
+                    name=str(payload["name"]) if payload.get("name") else None,
+                    region=str(payload["region"]) if payload.get("region") else None,
+                    allow_cidrs=allow_cidrs,
+                    port=int(payload["port"]) if payload.get("port") is not None else None,
+                    workspace=str(payload["workspace"]) if payload.get("workspace") else None,
+                    no_install=bool(payload.get("no_install", False)),
+                )
+        except (ValueError, TypeError) as exc:
+            raise tornado.web.HTTPError(400, reason=f"Invalid connect parameter: {exc}") from exc
+        except RSIBoxCLIError as exc:
+            self._write_cli_error(exc)
+            return
+
+        connections: dict[str, JupyterConnectionInfo] = self.settings.setdefault(
+            "rsibox_connections", {}
+        )
+        connections[conn.box_id] = conn
+        self.finish(json.dumps(conn.to_public_dict()))
+
+
+class UploadHandler(_RSIBoxBaseHandler):
+    """``POST /rsibox/upload`` — upload a local file to a running RSIBox sandbox."""
+
+    @tornado.web.authenticated
+    async def post(self) -> None:
+        payload = self._read_json_body()
+        box_id = str(payload.get("box_id", "")).strip()
+        source = str(payload.get("source", "")).strip()
+        destination = str(payload.get("destination", "")).strip()
+        mode = str(payload["mode"]).strip() if payload.get("mode") else None
+        if not box_id or not source or not destination:
+            raise tornado.web.HTTPError(
+                400, reason="box_id, source, and destination are required fields"
+            )
+
+        try:
+            output = await self.get_cli().aupload(box_id, source, destination, mode=mode)
+        except (ValueError, TypeError) as exc:
+            raise tornado.web.HTTPError(400, reason=f"Invalid upload parameter: {exc}") from exc
+        except RSIBoxCLIError as exc:
+            self._write_cli_error(exc)
+            return
+
+        self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
+
+
+class DownloadHandler(_RSIBoxBaseHandler):
+    """``POST /rsibox/download`` — download a file from a running RSIBox sandbox."""
+
+    @tornado.web.authenticated
+    async def post(self) -> None:
+        payload = self._read_json_body()
+        box_id = str(payload.get("box_id", "")).strip()
+        source = str(payload.get("source", "")).strip()
+        destination = str(payload["destination"]).strip() if payload.get("destination") else None
+        if not box_id or not source:
+            raise tornado.web.HTTPError(400, reason="box_id and source are required fields")
+
+        try:
+            output = await self.get_cli().adownload(box_id, source, destination)
+        except RSIBoxCLIError as exc:
+            self._write_cli_error(exc)
+            return
+
+        self.finish(json.dumps({"ok": True, "box_id": box_id, "output": output}))
+
+
+def setup_handlers(web_app: Any, *, cli: RSIBoxCLI | None = None) -> None:
+    """Register all ``/rsibox/*`` routes on a Jupyter Server Tornado ``web_app``."""
+    if cli is not None:
+        web_app.settings["rsibox_cli"] = cli
+    web_app.settings.setdefault("rsibox_connections", {})
+
+    base_url = web_app.settings.get("base_url", "/")
+    handlers = [
+        (url_path_join(base_url, "rsibox", "boxes"), BoxesHandler),
+        (url_path_join(base_url, "rsibox", "offers"), OffersHandler),
+        (url_path_join(base_url, "rsibox", "connect"), ConnectHandler),
+        (url_path_join(base_url, "rsibox", "upload"), UploadHandler),
+        (url_path_join(base_url, "rsibox", "download"), DownloadHandler),
+    ]
+    web_app.add_handlers(".*$", handlers)

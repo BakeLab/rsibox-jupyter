@@ -1,0 +1,54 @@
+{
+  "name": "@rsibox/jupyter",
+  "version": "0.1.0",
+  "description": "JupyterLab 4 sidebar extension for RSIBox GPU sandboxes",
+  "keywords": [
+    "jupyter",
+    "jupyterlab",
+    "jupyterlab-extension",
+    "rsibox",
+    "gpu"
+  ],
+  "homepage": "https://github.com/BakeLab/rsibox-jupyter",
+  "bugs": {
+    "url": "https://github.com/BakeLab/rsibox-jupyter/issues"
+  },
+  "license": "Apache-2.0",
+  "author": {
+    "name": "BakeLab"
+  },
+  "files": [
+    "lib/**/*.{d.ts,eot,gif,html,jpg,js,js.map,json,png,svg,woff2,ttf}",
+    "style/**/*.{css,js,eot,gif,html,jpg,json,png,svg,woff2,ttf}"
+  ],
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "style": "style/index.css",
+  "sideEffects": [
+    "style/*.css",
+    "style/index.js"
+  ],
+  "scripts": {
+    "build": "jlpm build:lib && jlpm build:labextension:dev",
+    "build:prod": "jlpm clean && jlpm build:lib:prod && jlpm build:labextension",
+    "build:labextension": "jupyter labextension build .",
+    "build:labextension:dev": "jupyter labextension build --development True .",
+    "build:lib": "tsc --sourceMap",
+    "build:lib:prod": "tsc",
+    "clean": "rm -rf lib tsconfig.tsbuildinfo rsibox_jupyter/labextension",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@jupyterlab/application": "^4.0.0",
+    "@jupyterlab/services": "^7.0.0",
+    "@lumino/widgets": "^2.0.0"
+  },
+  "devDependencies": {
+    "@jupyterlab/builder": "^4.0.0",
+    "typescript": "~5.7.0"
+  },
+  "jupyterlab": {
+    "extension": true,
+    "outputDir": "rsibox_jupyter/labextension"
+  }
+}

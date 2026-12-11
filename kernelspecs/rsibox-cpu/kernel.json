@@ -1,0 +1,24 @@
+{
+  "argv": [
+    "python",
+    "-m",
+    "rsibox_jupyter.launcher",
+    "-f",
+    "{connection_file}"
+  ],
+  "display_name": "RSIBox CPU (Python 3)",
+  "language": "python",
+  "interrupt_mode": "signal",
+  "metadata": {
+    "debugger": false,
+    "kernel_provisioner": {
+      "provisioner_name": "rsibox-provisioner",
+      "config": {
+        "cores": 2,
+        "memory": "4GiB",
+        "disk": "50GiB",
+        "box_name": "jupyter-cpu"
+      }
+    }
+  }
+}

@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+coverage.xml
+.coverage
+
+# Node / JupyterLab
+node_modules/
+lib/
+*.tsbuildinfo
+rsibox_jupyter/labextension/
+
+# OS / Editors
+.DS_Store
+.vscode/
+.idea/
