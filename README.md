@@ -51,15 +51,14 @@ Use Python 3.11+ and Node.js 24:
 ```bash
 uv sync --frozen --extra dev
 npm ci
-uv run --no-sync ruff check .
-uv run --no-sync mypy
+make lint
 uv run --no-sync pytest -q
-npm run lint
-npm run typecheck
 npm run build:lib:prod
 uv run --no-sync jupyter labextension build .
 uv build
 ```
+
+`make lint` runs Ruff correctness/security checks, strict Mypy, shell syntax checks, ESLint with type-aware rules, and TypeScript type checking. CI uses the same `lint-python` and `lint-frontend` targets.
 
 Release wheels require the built frontend. CI checks Python 3.11 and 3.14 and builds both the frontend and Python distributions.
 
