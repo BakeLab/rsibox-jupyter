@@ -19,12 +19,6 @@ interface IBoxesResponse {
   boxes: IBoxRecord[];
 }
 
-interface IConnectResponse {
-  box_id: string;
-  kernel_name: string;
-  region?: string;
-}
-
 type JsonObject = Record<string, unknown>;
 
 function isObject(value: unknown): value is JsonObject {
@@ -75,20 +69,7 @@ function parseBoxesResponse(data: unknown): IBoxesResponse {
   return { boxes };
 }
 
-function parseConnectResponse(data: unknown): IConnectResponse {
-  const boxId = isObject(data) ? optString(data, 'box_id') : undefined;
-  const kernelName = isObject(data) ? optString(data, 'kernel_name') : undefined;
-  if (!isObject(data) || boxId === undefined || kernelName === undefined) {
-    throw new Error('Unexpected response from /rsibox/connect');
-  }
-  return {
-    box_id: boxId,
-    kernel_name: kernelName,
-    region: optString(data, 'region')
-  };
-}
-
-type StatusTone = 'idle' | 'attached' | 'busy' | 'error';
+type StatusTone = 'idle' | 'busy' | 'error';
 
 function stateBadgeClass(state: string): string {
   const normalized = state.trim().toLowerCase();
@@ -163,13 +144,10 @@ class RSIBoxSidebarWidget extends Widget {
   private readonly statusTextEl: HTMLSpanElement;
   private readonly statusCountEl: HTMLSpanElement;
   private readonly refreshBtn: HTMLButtonElement;
-  private readonly createBtn: HTMLButtonElement;
   private busy = false;
   private boxes: IBoxRecord[] = [];
-  private attachedBoxId: string | null = null;
-  private attachedRegion: string | null = null;
 
-  constructor(private readonly app: JupyterFrontEnd) {
+  constructor() {
     super();
     this.id = 'rsibox-jupyter-sidebar';
     this.title.label = 'RSIBox';
@@ -195,16 +173,7 @@ class RSIBoxSidebarWidget extends Widget {
       void this.refresh();
     });
 
-    this.createBtn = document.createElement('button');
-    this.createBtn.type = 'button';
-    this.createBtn.className = 'rsibox-btn rsibox-btn-primary';
-    this.createBtn.textContent = '+ GPU Box';
-    this.createBtn.addEventListener('click', () => {
-      void this.connectBox(undefined, 'class=cuda:1');
-    });
-
     actions.appendChild(this.refreshBtn);
-    actions.appendChild(this.createBtn);
     header.appendChild(title);
     header.appendChild(actions);
 
@@ -249,13 +218,6 @@ class RSIBoxSidebarWidget extends Widget {
   private setBusy(busy: boolean, statusText?: string): void {
     this.busy = busy;
     this.refreshBtn.disabled = busy;
-    this.createBtn.disabled = busy;
-    const actionBtns = this.listEl.querySelectorAll<HTMLButtonElement>(
-      '.rsibox-card-action'
-    );
-    actionBtns.forEach(btn => {
-      btn.disabled = busy;
-    });
     if (statusText !== undefined) {
       this.setStatus(busy ? 'busy' : 'idle', statusText);
     }
@@ -263,16 +225,6 @@ class RSIBoxSidebarWidget extends Widget {
 
   private updateIdleStatus(): void {
     this.statusCountEl.textContent = formatBoxCount(this.boxes.length);
-    if (this.attachedBoxId) {
-      const attached = this.boxes.find(b => b.id === this.attachedBoxId);
-      const label = attached?.name || this.attachedBoxId;
-      const region = attached?.region || this.attachedRegion;
-      const tooltip = region
-        ? `Attached: ${label} (${this.attachedBoxId}, ${region})`
-        : `Attached: ${label} (${this.attachedBoxId})`;
-      this.setStatus('attached', `Attached · ${label}`, tooltip);
-      return;
-    }
     this.setStatus(
       'idle',
       this.boxes.length === 0 ? 'No active sandboxes' : 'Ready'
@@ -287,13 +239,6 @@ class RSIBoxSidebarWidget extends Widget {
     try {
       const data = parseBoxesResponse(await requestAPI('rsibox/boxes'));
       this.boxes = data.boxes;
-      if (
-        this.attachedBoxId &&
-        !this.boxes.some(box => box.id === this.attachedBoxId)
-      ) {
-        this.attachedBoxId = null;
-        this.attachedRegion = null;
-      }
       this.renderBoxes(this.boxes);
       this.setBusy(false);
       this.updateIdleStatus();
@@ -304,67 +249,20 @@ class RSIBoxSidebarWidget extends Widget {
     }
   }
 
-  private async connectBox(
-    boxId?: string,
-    accelerator?: string
-  ): Promise<void> {
-    if (this.busy) {
-      return;
-    }
-    const label = boxId ? 'Attaching…' : 'Creating GPU box…';
-    this.setBusy(true, label);
-    try {
-      const body: Record<string, unknown> = {};
-      if (boxId) {
-        body.box_id = boxId;
-      } else if (accelerator) {
-        body.accelerator = accelerator;
-      }
-      const res = parseConnectResponse(
-        await requestAPI('rsibox/connect', {
-          method: 'POST',
-          body: JSON.stringify(body)
-        })
-      );
-      this.attachedBoxId = res.box_id;
-      this.attachedRegion = res.region ?? null;
-      this.setBusy(false);
-      if (this.boxes.length > 0) {
-        this.renderBoxes(this.boxes);
-      }
-      this.updateIdleStatus();
-      if (this.app.commands.hasCommand('notebook:create-new')) {
-        await this.app.serviceManager.kernelspecs.refreshSpecs();
-        await this.app.commands.execute('notebook:create-new', {
-          kernelName: res.kernel_name
-        });
-      }
-      await this.refresh();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setBusy(false);
-      this.setStatus('error', `Connect failed: ${msg}`, msg);
-    }
-  }
-
   private renderBoxes(boxes: IBoxRecord[]): void {
     this.listEl.replaceChildren();
     if (boxes.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'rsibox-empty';
       empty.textContent =
-        'No RSIBox sandboxes found. Click "+ GPU Box" to start one.';
+        'No RSIBox sandboxes found. Create one with the RSIBox CLI or website.';
       this.listEl.appendChild(empty);
       return;
     }
 
     for (const box of boxes) {
-      const isAttached = this.attachedBoxId === box.id;
-
       const card = document.createElement('div');
-      card.className = isAttached
-        ? 'rsibox-card rsibox-card-attached'
-        : 'rsibox-card';
+      card.className = 'rsibox-card';
 
       const top = document.createElement('div');
       top.className = 'rsibox-card-top';
@@ -374,27 +272,7 @@ class RSIBoxSidebarWidget extends Widget {
       name.textContent = box.name || box.id;
       name.title = `${box.name || box.id} (${box.id})`;
 
-      const attachBtn = document.createElement('button');
-      attachBtn.type = 'button';
-      attachBtn.disabled = this.busy;
-      if (isAttached) {
-        attachBtn.className = 'rsibox-btn rsibox-btn-attached rsibox-card-action';
-        attachBtn.textContent = 'Attached ✓';
-        attachBtn.setAttribute('aria-pressed', 'true');
-        attachBtn.title =
-          'Attached — click to open a new notebook on this sandbox';
-      } else {
-        attachBtn.className = 'rsibox-btn rsibox-card-action';
-        attachBtn.textContent = 'Attach';
-        attachBtn.setAttribute('aria-pressed', 'false');
-        attachBtn.title = 'Attach to this sandbox';
-      }
-      attachBtn.addEventListener('click', () => {
-        void this.connectBox(box.id, box.gpu_label);
-      });
-
       top.appendChild(name);
-      top.appendChild(attachBtn);
 
       const badges = document.createElement('div');
       badges.className = 'rsibox-badges';
@@ -445,10 +323,10 @@ class RSIBoxSidebarWidget extends Widget {
 
 const plugin: JupyterFrontEndPlugin<void> = {
   id: '@rsibox/jupyter:plugin',
-  description: 'RSIBox GPU Sandbox sidebar and remote kernel launcher.',
+  description: 'RSIBox sandbox status and resources sidebar.',
   autoStart: true,
   activate: (app: JupyterFrontEnd) => {
-    const widget = new RSIBoxSidebarWidget(app);
+    const widget = new RSIBoxSidebarWidget();
     app.shell.add(widget, 'left', { rank: 600 });
     void widget.refresh();
   }

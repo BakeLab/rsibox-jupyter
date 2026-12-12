@@ -11,7 +11,6 @@ import tornado.httpserver
 import tornado.netutil
 import tornado.web
 from jupyter_client.kernelspec import KernelSpecManager
-from jupyter_client.provisioning.factory import KernelProvisionerFactory
 from jupyter_server.auth.identity import IdentityProvider, User
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
@@ -24,7 +23,6 @@ from rsibox_jupyter.cli import (
     RSIBoxCLI,
     RSIBoxCLIError,
 )
-from rsibox_jupyter.provisioner import RSIBoxKernelProvisioner
 from rsibox_jupyter.server_handlers import setup_handlers
 
 
@@ -116,7 +114,7 @@ class _FakeCLI(RSIBoxCLI):
 
 @pytest.mark.asyncio
 async def test_server_handlers_end_to_end(
-    kernel_spec_manager: KernelSpecManager, monkeypatch: pytest.MonkeyPatch,
+    kernel_spec_manager: KernelSpecManager,
 ) -> None:
     cli = _FakeCLI()
     web_app = tornado.web.Application(
@@ -152,55 +150,17 @@ async def test_server_handlers_end_to_end(
         offers_payload = json.loads(res.body.decode("utf-8"))
         assert offers_payload["offers"][0]["id"] == "h100-1x"
 
-        # POST /rsibox/connect (MUST NOT leak token in HTTP response!)
-        res = await client.fetch(
-            HTTPRequest(
-                f"{base}/rsibox/connect",
-                method="POST",
-                body=json.dumps({"accelerator": "class=cuda:1"}),
-                headers={"Content-Type": "application/json"},
+        # Remote kernel requests cannot create sandboxes or install kernelspecs.
+        for body in ({"accelerator": "class=cuda:1"}, {"box_id": "sbx_gpu_1"}):
+            res = await client.fetch(
+                HTTPRequest(
+                    f"{base}/rsibox/connect", method="POST",
+                    body=json.dumps(body),
+                    headers={"Content-Type": "application/json"},
+                ), raise_error=False,
             )
-        )
-        assert res.code == 200
-        conn_payload = json.loads(res.body.decode("utf-8"))
-        assert conn_payload["box_id"] == "sbx_new_1"
-        assert conn_payload["region"] == "us-west-2"
-        assert "token" not in conn_payload
-        assert cli.secret not in res.body.decode("utf-8")
-        assert "rsibox_connections" not in web_app.settings
-        assert "url" not in conn_payload
-        assert "ws_url" not in conn_payload
-
-        # A second attach must not overwrite the first notebook's target.
-        res = await client.fetch(
-            HTTPRequest(
-                f"{base}/rsibox/connect", method="POST",
-                body=json.dumps({"box_id": "sbx_gpu_1"}),
-                headers={"Content-Type": "application/json"},
-            )
-        )
-        attached_payload = json.loads(res.body.decode("utf-8"))
-        assert attached_payload["kernel_name"] != conn_payload["kernel_name"]
-        monkeypatch.setenv("RSIBOX_JUPYTER_BOX_ID", "unrelated-default-box")
-
-        async def remote_kernel(conn: JupyterConnectionInfo) -> tuple[str, bool]:
-            return "remote-kernel", True
-
-        for payload in (conn_payload, attached_payload):
-            spec = kernel_spec_manager.get_kernel_spec(payload["kernel_name"])
-            assert cli.secret not in json.dumps(spec.to_dict())
-            provisioner = KernelProvisionerFactory.instance().create_provisioner_instance(
-                "local-kernel", spec, None,
-            )
-            assert isinstance(provisioner, RSIBoxKernelProvisioner)
-            monkeypatch.setattr(provisioner, "_get_cli", lambda: cli)
-            monkeypatch.setattr(provisioner, "_ensure_remote_kernel", remote_kernel)
-            await provisioner.pre_launch()
-            assert cli.calls[-1][1][0] == payload["box_id"]
-
-        # Only the initial + GPU Box request creates a sandbox.
-        starts = [call for call in cli.calls if call[0] == "start_jupyter"]
-        assert sum(call[1][0] is None for call in starts) == 1
+            assert res.code == 404
+        assert not any(name == "start_jupyter" for name, _ in cli.calls)
 
         # POST /rsibox/upload
         res = await client.fetch(
@@ -251,59 +211,6 @@ async def test_server_handlers_end_to_end(
         body_str = res.body.decode("utf-8")
         assert cli.secret not in body_str
         assert REDACTED in body_str
-    finally:
-        client.close()
-        server.stop()
-
-
-@pytest.mark.asyncio
-async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
-    kernel_spec_manager: KernelSpecManager,
-) -> None:
-    cli = _FakeCLI()
-    web_app = tornado.web.Application(
-        base_url="/",
-        xsrf_cookies=False,
-        disable_check_xsrf=True,
-        identity_provider=_StubIdentityProvider(),
-        allow_remote_access=True,
-        kernel_spec_manager=kernel_spec_manager,
-    )
-    setup_handlers(web_app, cli=cli)
-
-    sockets = tornado.netutil.bind_sockets(0, "127.0.0.1")
-    port = sockets[0].getsockname()[1]
-    server = tornado.httpserver.HTTPServer(web_app)
-    server.add_sockets(sockets)
-    client = AsyncHTTPClient()
-
-    try:
-        base = f"http://127.0.0.1:{port}"
-
-        # Non-list allow_cidrs -> 400
-        res = await client.fetch(
-            HTTPRequest(
-                f"{base}/rsibox/connect",
-                method="POST",
-                body=json.dumps({"allow_cidrs": "0.0.0.0/0"}),
-                headers={"Content-Type": "application/json"},
-            ),
-            raise_error=False,
-        )
-        assert res.code == 400
-
-        # Removed security settings must be rejected, never silently ignored.
-        res = await client.fetch(
-            HTTPRequest(
-                f"{base}/rsibox/connect",
-                method="POST",
-                body=json.dumps({"accelerator": "class=cuda:1", "allow_cidrs": ["10.0.0.0/8"]}),
-                headers={"Content-Type": "application/json"},
-            ),
-            raise_error=False,
-        )
-        assert res.code == 400
-        assert not cli.calls
     finally:
         client.close()
         server.stop()

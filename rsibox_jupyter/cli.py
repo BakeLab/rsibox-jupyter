@@ -23,7 +23,6 @@ from rsibox import (
     RsiboxAPIError,
     RsiboxClient,
     RunResult,
-    SandboxPortConnection,
     upload_local_file,
 )
 
@@ -496,7 +495,7 @@ class JupyterConnectionInfo:
     url: str
     ws_url: str
     token: str = field(repr=False)
-    _forward: SandboxPortConnection | None = field(default=None, repr=False, compare=False)
+    _forward: contextlib.ExitStack | None = field(default=None, repr=False, compare=False)
     port: int = DEFAULT_JUPYTER_PORT
     region: str | None = None
     workspace: str = DEFAULT_JUPYTER_WORKSPACE
@@ -896,106 +895,8 @@ class RSIBoxCLI:
         workspace: str | None = None,
         no_install: bool = False,
     ) -> JupyterConnectionInfo:
-        """Create or attach to a Linux RSIBox sandbox and bootstrap headless ``jupyter-server``."""
-        _ = region  # Placement region is server-assigned metadata in the 1.4.0 public API.
-        effective_port = validate_jupyter_port(port)
-        effective_workspace = validate_jupyter_workspace(workspace)
-
-        created = not bool(box_id)
-        spec: dict[str, Any] | None = None
-        if created:
-            effective_cores = DEFAULT_JUPYTER_CORES if cores is None else int(cores)
-            if isinstance(cores, bool) or effective_cores < 1:
-                raise ValueError("cores must be a positive integer")
-            effective_memory_mb = (
-                DEFAULT_JUPYTER_MEMORY_MB if memory is None else parse_size_mib(memory)
-            )
-            effective_disk_mb = DEFAULT_JUPYTER_DISK_MB if disk is None else parse_size_mib(disk)
-
-            spec = {
-                "runtime": "sandbox-vm",
-                "network": "gateway",
-                "cpu": {
-                    "vcpus": effective_cores,
-                    "memory_mb": effective_memory_mb,
-                },
-                "disk_mb": effective_disk_mb,
-                "life": (life or "").strip() or DEFAULT_JUPYTER_LIFE,
-            }
-            if accelerator:
-                accel_req = parse_accelerator_spec(accelerator)
-                if accel_req.get("class") == "mps":
-                    raise ValueError("jupyter requires Linux; accelerator class=mps requires macOS")
-                spec["accelerator"] = accel_req
-
-        client = self._get_client()
-        try:
-            if spec is not None:
-                box: Mapping[str, Any] = client.create_sandbox(
-                    spec,
-                    name=(name or "").strip() or DEFAULT_JUPYTER_NAME,
-                    idempotency_key=idempotency_key or None,
-                )
-                resolved_id = str(box.get("id", ""))
-                if not resolved_id:
-                    raise RSIBoxCLIError("sandbox response is missing its ID")
-                if str(box.get("state", "")) != "running":
-                    box = client.wait_until_running(
-                        resolved_id,
-                        timeout_s=max(float(self.timeout), 300.0),
-                    )
-            elif box_id:
-                box = client.get_sandbox(box_id)
-                resolved_id = str(box.get("id", ""))
-                if resolved_id != box_id:
-                    raise RSIBoxCLIError("sandbox response has invalid identity")
-                if str(box.get("state", "")) in _PENDING_SANDBOX_STATES:
-                    box = client.wait_until_running(
-                        resolved_id,
-                        timeout_s=max(float(self.timeout), 300.0),
-                    )
-            else:  # pragma: no cover - `created` is defined as `not box_id`
-                raise RSIBoxCLIError("box_id is required to attach to an existing Box")
-
-            self._validate_jupyter_box(box)
-            token, reused = self._prepare_jupyter(
-                client,
-                resolved_id,
-                port=effective_port,
-                workspace=effective_workspace,
-                no_install=no_install,
-            )
-            forward = client.connect_sandbox_port(resolved_id, effective_port)
-            forward.__enter__()
-        except (
-            RSIBoxCLIError,
-            RsiboxAPIError,
-            ExecWaitTimeout,
-            urllib.error.URLError,
-            TimeoutError,
-            OSError,
-            RuntimeError,
-        ) as exc:
-            raise self._wrap_error(exc) from exc
-
-        base_url = forward.url
-        ws_url = "ws://" + base_url.removeprefix("http://")
-        region_val = box.get("region")
-        resolved_region = (
-            str(region_val).strip() if isinstance(region_val, str) and region_val.strip() else None
-        )
-        return JupyterConnectionInfo(
-            box_id=resolved_id,
-            url=base_url,
-            ws_url=ws_url,
-            token=token,
-            _forward=forward,
-            port=effective_port,
-            region=resolved_region,
-            workspace=effective_workspace,
-            created=created,
-            reused=reused,
-        )
+        """Remote kernel startup is paused; listing and file operations remain available."""
+        raise RSIBoxCLIError("Remote kernels are not available in rsibox-jupyter 0.1.0")
 
     # ---- Async methods (non-blocking wrappers around synchronous SDK calls) ----
 

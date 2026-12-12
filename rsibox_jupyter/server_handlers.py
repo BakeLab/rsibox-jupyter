@@ -216,7 +216,7 @@ def setup_handlers(web_app: Any, *, cli: RSIBoxCLI | None = None) -> None:
     handlers = [
         (url_path_join(base_url, "rsibox", "boxes"), BoxesHandler),
         (url_path_join(base_url, "rsibox", "offers"), OffersHandler),
-        (url_path_join(base_url, "rsibox", "connect"), ConnectHandler),
+        # Remote kernel creation/attachment is not exposed in 0.1.0.
         (url_path_join(base_url, "rsibox", "upload"), UploadHandler),
         (url_path_join(base_url, "rsibox", "download"), DownloadHandler),
     ]

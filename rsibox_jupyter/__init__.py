@@ -1,4 +1,4 @@
-"""RSIBox Jupyter ecosystem extension (KernelProvisionerBase + JupyterLab 4)."""
+"""RSIBox sandbox sidebar and IPython file/GPU magics."""
 
 from __future__ import annotations
 

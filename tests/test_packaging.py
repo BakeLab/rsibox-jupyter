@@ -46,20 +46,16 @@ def test_pyproject_metadata_python311_and_rsibox_sdk_dep() -> None:
     assert "pyzmq" in dep_names
     assert "websockets" in dep_names
 
-    assert pyproject["tool"]["hatch"]["metadata"]["allow-direct-references"] is True
-
-    provisioners = project["entry-points"]["jupyter_client.kernel_provisioners"]
-    assert (
-        provisioners["rsibox-provisioner"] == "rsibox_jupyter.provisioner:RSIBoxKernelProvisioner"
-    )
+    assert all(" @ " not in dep for dep in project["dependencies"])
+    assert "rsibox>=1.4.0,<2" in project["dependencies"]
+    assert not project.get("entry-points", {}).get("jupyter_client.kernel_provisioners")
 
     shared_data = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["shared-data"]
     assert (
         shared_data["jupyter-config/server-config/rsibox_jupyter.json"]
         == "etc/jupyter/jupyter_server_config.d/rsibox_jupyter.json"
     )
-    assert shared_data["kernelspecs/rsibox-gpu"] == "share/jupyter/kernels/rsibox-gpu"
-    assert shared_data["kernelspecs/rsibox-cpu"] == "share/jupyter/kernels/rsibox-cpu"
+    assert not any("kernelspecs/" in path for path in shared_data)
 
 
 def test_bundled_jupyter_remote_bootstrap_script() -> None:

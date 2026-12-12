@@ -1,13 +1,14 @@
 [build-system]
-requires = ["hatchling>=1.25.0"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "rsibox-jupyter"
 version = "0.1.0"
-description = "Official Jupyter ecosystem extension (KernelProvisionerBase + JupyterLab 4) for RSIBox GPU sandboxes"
+description = "RSIBox sandbox sidebar, file transfers, and GPU inspection for Jupyter"
 readme = "README.md"
-license = "Apache-2.0"
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"]
 requires-python = ">=3.11"
 authors = [
     { name = "BakeLab", email = "eng@bakelab.ai" },
@@ -16,7 +17,6 @@ keywords = [
     "jupyter",
     "jupyterlab",
     "jupyterlab-extension",
-    "kernel-provisioner",
     "gpu",
     "sandbox",
     "rsibox",
@@ -30,7 +30,6 @@ classifiers = [
     "Framework :: Jupyter :: JupyterLab :: Extensions :: Prebuilt",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
@@ -45,7 +44,7 @@ dependencies = [
     "jupyter-client>=8.6.0",
     "jupyter-server>=2.14.0,<3",
     "pyzmq>=26.0.0",
-    "rsibox @ git+https://github.com/BakeLab/rsibox_sdk.git@40266b7f4f9ee4a7a8d419d79c3745b8fbabc220#subdirectory=python",
+    "rsibox>=1.4.0,<2",
     "traitlets>=5.14.0",
     "websockets>=13.0",
 ]
@@ -66,11 +65,12 @@ Homepage = "https://github.com/BakeLab/rsibox-jupyter"
 Repository = "https://github.com/BakeLab/rsibox-jupyter"
 Issues = "https://github.com/BakeLab/rsibox-jupyter/issues"
 
-[project.entry-points."jupyter_client.kernel_provisioners"]
-rsibox-provisioner = "rsibox_jupyter.provisioner:RSIBoxKernelProvisioner"
+# Remote kernel registration is paused for the first release.
+# [project.entry-points."jupyter_client.kernel_provisioners"]
+# rsibox-provisioner = "rsibox_jupyter.provisioner:RSIBoxKernelProvisioner"
 
-[tool.hatch.metadata]
-allow-direct-references = true
+[tool.hatch.build]
+artifacts = ["rsibox_jupyter/labextension/**"]
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -85,6 +85,8 @@ include = [
     "/package.json",
     "/tsconfig.json",
     "/LICENSE",
+    "/NOTICE",
+    "/THIRD_PARTY_LICENSES",
     "/README.md",
 ]
 exclude = [
@@ -99,8 +101,8 @@ packages = ["rsibox_jupyter"]
 
 [tool.hatch.build.targets.wheel.shared-data]
 "jupyter-config/server-config/rsibox_jupyter.json" = "etc/jupyter/jupyter_server_config.d/rsibox_jupyter.json"
-"kernelspecs/rsibox-gpu" = "share/jupyter/kernels/rsibox-gpu"
-"kernelspecs/rsibox-cpu" = "share/jupyter/kernels/rsibox-cpu"
+# "kernelspecs/rsibox-gpu" = "share/jupyter/kernels/rsibox-gpu"
+# "kernelspecs/rsibox-cpu" = "share/jupyter/kernels/rsibox-cpu"
 
 [tool.hatch.build.hooks.custom]
 path = "hatch_build.py"

@@ -19,7 +19,6 @@ from rsibox_jupyter.cli import (
     OfferInfo,
     RSIBoxCLI,
     RSIBoxCLIError,
-    load_jupyter_remote_script,
     offers_from_project_offers,
     parse_accelerator_spec,
     parse_file_mode,
@@ -371,106 +370,13 @@ def test_token_redaction_everywhere() -> None:
     assert secret not in cli_err.stderr
 
 
-def test_start_jupyter_create_flow_via_sdk() -> None:
-    token = "0123456789abcdef" * 4
-    sdk = _MockSDKClient(project="ml-team")
-    sdk.create_result = _sample_running_sandbox(
-        "sbx_created",
-        state="creating",
-    )
-    sdk.wait_result = _sample_running_sandbox(
-        "sbx_created",
-        state="running",
-        region="us-central-1",
-    )
-    sdk.run_result = RunResult(
-        exec_id="exec_1",
-        run_id="run_1",
-        state="done",
-        exit_code=0,
-        oom_killed=False,
-        stdout=f'RSIBOX_JUPYTER_READY {{"token":"{token}","reused":false}}\n',
-        stderr="",
-    )
-
-    cli = RSIBoxCLI(client=sdk)  # type: ignore[arg-type]
-    conn = cli.start_jupyter(
-        accelerator="H100:1",
-        cores=8,
-        memory="32GiB",
-        disk="100GiB",
-        life="12h",
-        name="train-box",
-        idempotency_key="idem-1",
-        port=8888,
-        workspace="/root/work",
-        no_install=True,
-    )
-
-    assert conn.box_id == "sbx_created"
-    assert conn.url == "http://127.0.0.1:49100"
-    assert conn.ws_url == "ws://127.0.0.1:49100"
-    assert conn.token == token
-    assert conn.port == 8888
-    assert conn.region == "us-central-1"
-    assert conn.workspace == "/root/work"
-    assert conn.created is True
-    assert conn.reused is False
-
-    create_call = next(payload for name, payload in sdk.calls if name == "create_sandbox")
-    assert create_call["name"] == "train-box"
-    assert create_call["idempotency_key"] == "idem-1"
-    assert create_call["spec"] == {
-        "runtime": "sandbox-vm",
-        "network": "gateway",
-        "cpu": {"vcpus": 8, "memory_mb": 32768},
-        "disk_mb": 102400,
-        "life": "12h",
-        "accelerator": {"model": "H100", "count": 1},
-    }
-
-    run_call = next(payload for name, payload in sdk.calls if name == "run")
-    assert run_call["sandbox_id"] == "sbx_created"
-    assert run_call["user"] == "root"
-    assert run_call["cwd"] == "/"
-    assert run_call["env"] == {"HOME": "/root", "NO_COLOR": "1"}
-    assert run_call["cmd"][0:2] == ["sh", "-c"]
-    assert run_call["cmd"][2] == load_jupyter_remote_script()
-    assert run_call["cmd"][3:] == ["rsibox-jupyter", "8888", "/root/work", "no-install"]
-
-
-def test_start_jupyter_attach_reuses_token_and_custom_guest_port() -> None:
-    token = "fedcba9876543210" * 4
+@pytest.mark.parametrize("box_id", [None, "sb_existing"])
+def test_remote_kernel_start_is_paused_without_sdk_requests(box_id: str | None) -> None:
     sdk = _MockSDKClient()
-    sdk.sandboxes["sbx_existing"] = _sample_running_sandbox(
-        "sbx_existing",
-        state="running",
-        region="sg",
-    )
-    sdk.run_result = RunResult(
-        exec_id="exec_2",
-        run_id="run_2",
-        state="done",
-        exit_code=0,
-        oom_killed=False,
-        stdout=f'RSIBOX_JUPYTER_READY {{"token":"{token}","reused":true}}\n',
-        stderr="",
-    )
-
     cli = RSIBoxCLI(client=sdk)  # type: ignore[arg-type]
-    conn = cli.start_jupyter("sbx_existing", port=9999)
-
-    assert conn.box_id == "sbx_existing"
-    assert conn.url == "http://127.0.0.1:49100"
-    assert conn.ws_url == "ws://127.0.0.1:49100"
-    assert conn.token == token
-    assert conn.region == "sg"
-    assert conn.created is False
-    assert conn.reused is True
-    assert not any(name == "create_sandbox" for name, _ in sdk.calls)
-    assert ("connect_sandbox_port", ("sbx_existing", 9999)) in sdk.calls
-    conn.close()
-    assert sdk.forward.closed
+    with pytest.raises(RSIBoxCLIError, match="Remote kernels are not available"):
+        cli.start_jupyter(box_id)
+    assert sdk.calls == []
 
 
 @pytest.mark.asyncio
@@ -503,39 +409,6 @@ async def test_cancelled_bootstrap_closes_late_forward(monkeypatch: pytest.Monke
     finally:
         release.set()
     assert await asyncio.to_thread(closed.wait, 5)
-
-
-def test_start_jupyter_error_cases() -> None:
-    sdk = _MockSDKClient()
-    cli = RSIBoxCLI(client=sdk)  # type: ignore[arg-type]
-
-    sdk.sandboxes["sbx_stopped"] = _sample_running_sandbox("sbx_stopped", state="terminated")
-    with pytest.raises(RSIBoxCLIError, match="requires a running Box"):
-        cli.start_jupyter("sbx_stopped")
-
-    # 4. macOS MPS accelerator rejected on create
-    with pytest.raises(ValueError, match="class=mps"):
-        cli.start_jupyter(accelerator="class=mps:1")
-
-    # 5. Bootstrap non-zero exit redacts token from error output
-    secret = "deadbeef" * 8
-    sdk.sandboxes["sbx_fail"] = _sample_running_sandbox(
-        "sbx_fail",
-    )
-    sdk.run_result = RunResult(
-        exec_id="exec_fail",
-        run_id="run_fail",
-        state="failed",
-        exit_code=1,
-        oom_killed=False,
-        stdout="",
-        stderr=f"JUPYTER_TOKEN={secret} failed to bind port",
-    )
-    with pytest.raises(RSIBoxCLIError) as exc_info:
-        cli.start_jupyter("sbx_fail")
-    assert exc_info.value.returncode == 1
-    assert secret not in str(exc_info.value)
-    assert REDACTED in str(exc_info.value)
 
 
 @pytest.mark.asyncio
