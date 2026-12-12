@@ -4,13 +4,13 @@ Manage RSIBox sandbox files and inspect remote resources from Jupyter.
 
 ## Features
 
-- A JupyterLab 4 sidebar lists sandboxes in your active project, including their status, GPU, region, CPU and memory. Refresh the list without leaving your notebook.
+- A JupyterLab 4 sidebar shows the sandbox you select, including its status, GPU, region, CPU and memory.
 - `%rsibox_push` uploads a local file to a sandbox.
 - `%rsibox_pull` downloads a sandbox file.
 - `%rsibox_gpu` shows sandbox details and GPU status.
 - Authentication and project selection reuse the official `rsibox` SDK, your saved `rsibox login` session, or `RSIBOX_API_KEY` and `RSIBOX_PROJECT`.
 
-Notebook cells run in the kernel you select, normally your local Python kernel. Version 0.1.0 does not register remote RSIBox kernels or expose sandbox create/attach buttons. Use the RSIBox CLI or website to create a sandbox before using the file and GPU commands.
+Notebook cells run in the kernel you select, normally your local Python kernel. Use the RSIBox CLI or website to create a sandbox before using the file and GPU commands.
 
 ## Install
 
@@ -26,7 +26,9 @@ jupyter lab
 The wheel includes the JupyterLab sidebar; Node.js is not needed to install it.
 The IPython magics also work in Notebook 7 and other IPython frontends.
 
-Open the **RSIBox** sidebar in JupyterLab and press **Refresh** to list your sandboxes.
+Open the **RSIBox** sidebar, enter an existing **Sandbox ID**, and press **View**. **Refresh** updates that sandbox; **Clear** removes the selection. The sidebar starts empty and keeps your selection only until the page is reloaded.
+
+The sidebar selection controls only the displayed status. In each notebook kernel, select the target separately with `--box SANDBOX_ID` or `RSIBOX_JUPYTER_BOX_ID`, as shown below.
 
 ## Files and GPU status
 
@@ -60,8 +62,6 @@ uv build
 ```
 
 Release wheels require the built frontend. CI checks Python 3.11 and 3.14 and builds both the frontend and Python distributions.
-
-Remote-kernel modules remain in the source for future development. Their registration and startup are disabled in this release.
 
 ## License
 

@@ -47,26 +47,20 @@ class _RSIBoxBaseHandler(APIHandler):
 
 
 class BoxesHandler(_RSIBoxBaseHandler):
-    """``GET /rsibox/boxes`` — list sandboxes in the active RSIBox project."""
+    """``GET /rsibox/boxes?box_id=...`` — inspect the explicitly selected sandbox."""
 
     @tornado.web.authenticated
     async def get(self) -> None:
-        states = self.get_query_arguments("state") or None
-        limit_raw = self.get_query_argument("limit", default=None)
-        limit: int | None = None
-        if limit_raw is not None:
-            try:
-                limit = int(limit_raw)
-            except ValueError as exc:
-                raise tornado.web.HTTPError(400, reason="limit must be an integer") from exc
-
+        box_id = self.get_query_argument("box_id", default="").strip()
+        if not box_id:
+            _ = self.finish(json.dumps({"boxes": []}))
+            return
         try:
-            boxes = await self.get_cli().alist_boxes(states=states, limit=limit)
+            box = await self.get_cli().aget_box(box_id)
         except RSIBoxCLIError as exc:
             self._write_cli_error(exc)
             return
-
-        _ = self.finish(json.dumps({"boxes": [box.to_dict() for box in boxes]}))
+        _ = self.finish(json.dumps({"boxes": [box.to_dict()]}))
 
 
 class OffersHandler(_RSIBoxBaseHandler):

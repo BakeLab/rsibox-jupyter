@@ -55,23 +55,21 @@ class _FakeCLI(RSIBoxCLI):
         self.secret = "9999aaaa8888bbbb7777cccc6666dddd9999aaaa8888bbbb7777cccc6666dddd"
         self.calls: list[tuple[str, Any]] = []
 
-    async def alist_boxes(self, **kwargs: Any) -> list[BoxInfo]:
-        self.calls.append(("list_boxes", kwargs))
+    async def aget_box(self, box_id: str) -> BoxInfo:
+        self.calls.append(("get_box", box_id))
         if self.fail:
             raise RSIBoxCLIError(
                 f"Authorization: token {self.secret} failed",
                 secrets=(self.secret,),
             )
-        return [
-            BoxInfo(
-                id="sbx_gpu_1",
-                name="train-h100",
-                state="running",
-                project_id="proj_1",
-                region="us-west-2",
-                accelerator=AcceleratorInfo(model="H100", count=1, gpu_class="cuda"),
-            )
-        ]
+        return BoxInfo(
+            id=box_id,
+            name="train-h100",
+            state="running",
+            project_id="proj_1",
+            region="us-west-2",
+            accelerator=AcceleratorInfo(model="H100", count=1, gpu_class="cuda"),
+        )
 
     async def alist_offers(self, project: str | None = None) -> list[OfferInfo]:
         self.calls.append(("list_offers", None))
@@ -136,13 +134,20 @@ async def test_server_handlers_end_to_end(
     try:
         base = f"http://127.0.0.1:{port}"
 
-        # GET /rsibox/boxes
-        res = await client.fetch(f"{base}/rsibox/boxes")
+        # An empty selection makes no SDK calls, even with old list parameters.
+        for query in ("", "?state=running&limit=100", "?box_id=%20"):
+            res = await client.fetch(f"{base}/rsibox/boxes{query}")
+            assert json.loads(res.body)["boxes"] == []
+        assert cli.calls == []
+
+        # Only the explicitly selected sandbox is fetched.
+        res = await client.fetch(f"{base}/rsibox/boxes?box_id=sbx_gpu_1")
         assert res.code == 200
         boxes_payload = json.loads(res.body.decode("utf-8"))
         assert len(boxes_payload["boxes"]) == 1
         assert boxes_payload["boxes"][0]["region"] == "us-west-2"
         assert boxes_payload["boxes"][0]["gpu_label"] == "H100"
+        assert cli.calls == [("get_box", "sbx_gpu_1")]
 
         # GET /rsibox/offers
         res = await client.fetch(f"{base}/rsibox/offers")
@@ -206,7 +211,7 @@ async def test_server_handlers_end_to_end(
 
         # CLI failure -> 502 with token redacted
         cli.fail = True
-        res = await client.fetch(f"{base}/rsibox/boxes", raise_error=False)
+        res = await client.fetch(f"{base}/rsibox/boxes?box_id=sbx_gpu_1", raise_error=False)
         assert res.code == 502
         body_str = res.body.decode("utf-8")
         assert cli.secret not in body_str

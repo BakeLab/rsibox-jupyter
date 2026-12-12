@@ -95,10 +95,6 @@ function stateBadgeClass(state: string): string {
   return 'rsibox-badge';
 }
 
-function formatBoxCount(count: number): string {
-  return count === 1 ? '1 box' : `${count} boxes`;
-}
-
 function formatResources(box: IBoxRecord): string {
   const parts: string[] = [];
   if (typeof box.cores === 'number' && box.cores > 0) {
@@ -142,16 +138,18 @@ class RSIBoxSidebarWidget extends Widget {
   private readonly listEl: HTMLDivElement;
   private readonly statusEl: HTMLDivElement;
   private readonly statusTextEl: HTMLSpanElement;
-  private readonly statusCountEl: HTMLSpanElement;
   private readonly refreshBtn: HTMLButtonElement;
+  private readonly boxInput: HTMLInputElement;
+  private readonly viewBtn: HTMLButtonElement;
+  private selectedId = '';
+  private requestVersion = 0;
   private busy = false;
-  private boxes: IBoxRecord[] = [];
 
   constructor() {
     super();
     this.id = 'rsibox-jupyter-sidebar';
     this.title.label = 'RSIBox';
-    this.title.caption = 'RSIBox GPU Sandboxes';
+    this.title.caption = 'RSIBox sandbox status';
     this.title.closable = false;
     this.addClass('rsibox-sidebar');
 
@@ -160,7 +158,7 @@ class RSIBoxSidebarWidget extends Widget {
 
     const title = document.createElement('h3');
     title.className = 'rsibox-title';
-    title.textContent = 'RSIBox Sandboxes';
+    title.textContent = 'RSIBox Sandbox';
 
     const actions = document.createElement('div');
     actions.className = 'rsibox-actions';
@@ -176,6 +174,42 @@ class RSIBoxSidebarWidget extends Widget {
     actions.appendChild(this.refreshBtn);
     header.appendChild(title);
     header.appendChild(actions);
+
+    const selection = document.createElement('form');
+    selection.className = 'rsibox-selection';
+    const label = document.createElement('label');
+    label.textContent = 'Sandbox ID';
+    label.htmlFor = 'rsibox-sandbox-id';
+    this.boxInput = document.createElement('input');
+    this.boxInput.id = label.htmlFor;
+    this.boxInput.type = 'text';
+    this.boxInput.placeholder = 'Enter a sandbox ID';
+    this.boxInput.autocomplete = 'off';
+    this.boxInput.spellcheck = false;
+    this.boxInput.addEventListener('input', () => {
+      this.clearResult();
+    });
+    this.viewBtn = document.createElement('button');
+    this.viewBtn.type = 'submit';
+    this.viewBtn.className = 'rsibox-btn rsibox-btn-primary';
+    this.viewBtn.textContent = 'View';
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'rsibox-btn rsibox-btn-ghost';
+    clearBtn.textContent = 'Clear';
+    clearBtn.addEventListener('click', () => {
+      this.boxInput.value = '';
+      this.clearResult();
+    });
+    const selectionActions = document.createElement('div');
+    selectionActions.className = 'rsibox-actions';
+    selectionActions.append(this.viewBtn, clearBtn);
+    selection.append(label, this.boxInput, selectionActions);
+    selection.addEventListener('submit', event => {
+      event.preventDefault();
+      this.selectedId = this.boxInput.value.trim();
+      void this.refresh();
+    });
 
     this.statusEl = document.createElement('div');
     this.statusEl.className = 'rsibox-status';
@@ -195,18 +229,16 @@ class RSIBoxSidebarWidget extends Widget {
     statusMain.appendChild(statusDot);
     statusMain.appendChild(this.statusTextEl);
 
-    this.statusCountEl = document.createElement('span');
-    this.statusCountEl.className = 'rsibox-status-count';
-
     this.statusEl.appendChild(statusMain);
-    this.statusEl.appendChild(this.statusCountEl);
 
     this.listEl = document.createElement('div');
     this.listEl.className = 'rsibox-list';
 
     this.node.appendChild(header);
+    this.node.appendChild(selection);
     this.node.appendChild(this.statusEl);
     this.node.appendChild(this.listEl);
+    this.clearResult();
   }
 
   private setStatus(tone: StatusTone, text: string, tooltip?: string): void {
@@ -217,33 +249,42 @@ class RSIBoxSidebarWidget extends Widget {
 
   private setBusy(busy: boolean, statusText?: string): void {
     this.busy = busy;
-    this.refreshBtn.disabled = busy;
+    this.refreshBtn.disabled = busy || !this.selectedId;
+    this.viewBtn.disabled = busy || !this.boxInput.value.trim();
     if (statusText !== undefined) {
       this.setStatus(busy ? 'busy' : 'idle', statusText);
     }
   }
 
-  private updateIdleStatus(): void {
-    this.statusCountEl.textContent = formatBoxCount(this.boxes.length);
-    this.setStatus(
-      'idle',
-      this.boxes.length === 0 ? 'No active sandboxes' : 'Ready'
-    );
+  private clearResult(): void {
+    ++this.requestVersion;
+    this.selectedId = '';
+    this.renderBoxes([]);
+    this.setBusy(false, 'No sandbox selected');
   }
 
   async refresh(): Promise<void> {
-    if (this.busy) {
+    if (this.busy || !this.selectedId) {
       return;
     }
-    this.setBusy(true, 'Loading sandboxes…');
+    const version = ++this.requestVersion;
+    this.listEl.replaceChildren();
+    this.setBusy(true, 'Loading sandbox…');
     try {
-      const data = parseBoxesResponse(await requestAPI('rsibox/boxes'));
-      this.boxes = data.boxes;
-      this.renderBoxes(this.boxes);
-      this.setBusy(false);
-      this.updateIdleStatus();
+      const data = parseBoxesResponse(
+        await requestAPI(`rsibox/boxes?box_id=${encodeURIComponent(this.selectedId)}`)
+      );
+      if (version !== this.requestVersion) {
+        return;
+      }
+      this.renderBoxes(data.boxes);
+      this.setBusy(false, 'Ready');
     } catch (err) {
+      if (version !== this.requestVersion) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
+      this.listEl.replaceChildren();
       this.setBusy(false);
       this.setStatus('error', `Error: ${msg}`, msg);
     }
@@ -255,7 +296,7 @@ class RSIBoxSidebarWidget extends Widget {
       const empty = document.createElement('div');
       empty.className = 'rsibox-empty';
       empty.textContent =
-        'No RSIBox sandboxes found. Create one with the RSIBox CLI or website.';
+        'Enter the sandbox ID you use for this notebook to view its status.';
       this.listEl.appendChild(empty);
       return;
     }
@@ -328,7 +369,6 @@ const plugin: JupyterFrontEndPlugin<void> = {
   activate: (app: JupyterFrontEnd) => {
     const widget = new RSIBoxSidebarWidget();
     app.shell.add(widget, 'left', { rank: 600 });
-    void widget.refresh();
   }
 };
 
