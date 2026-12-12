@@ -445,3 +445,21 @@ body[data-jp-theme-light='false'] .rsibox-sidebar,
   flex-shrink: 0;
   white-space: nowrap;
 }
+
+.rsibox-selection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--jp-border-color2);
+}
+
+.rsibox-selection input {
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--jp-border-color2);
+  border-radius: 4px;
+  background: var(--jp-input-background);
+  color: var(--jp-ui-font-color1);
+  font: inherit;
+}

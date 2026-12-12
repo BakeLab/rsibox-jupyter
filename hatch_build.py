@@ -1,4 +1,4 @@
-"""Custom Hatchling build hook for optional prebuilt JupyterLab 4 extension assets."""
+"""Include the prebuilt JupyterLab 4 frontend in release distributions."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ class CustomBuildHook(BuildHookInterface):
 
         root = Path(self.root)
         labext_dir = root / "rsibox_jupyter" / "labextension"
+        if not (labext_dir / "package.json").is_file() and version != "editable":
+            raise RuntimeError("Build the JupyterLab frontend before building a release wheel")
         if (labext_dir / "package.json").is_file():
             shared_data = build_data.setdefault("shared_data", {})
             shared_data[str(labext_dir)] = "share/jupyter/labextensions/@rsibox/jupyter"

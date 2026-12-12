@@ -1948,7 +1948,14 @@ wheels = [
 [[package]]
 name = "rsibox"
 version = "1.4.0"
-source = { git = "https://github.com/BakeLab/rsibox_sdk.git?subdirectory=python&rev=40266b7f4f9ee4a7a8d419d79c3745b8fbabc220#40266b7f4f9ee4a7a8d419d79c3745b8fbabc220" }
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/24/82/74fce2d4e64de9e498ff7e5e967e946911c14b69d61b5e616c3d03b03d65/rsibox-1.4.0.tar.gz", hash = "sha256:d6d8a3aa7866550eaa9e9e7addfb7d2b4c8c98b643cacc9e7ab22c707a948bae", size = 33320, upload-time = "2026-12-11T19:04:55.401Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1c/6d/31cb576b41d1280287da4b3f624d2ed0e96194530fe29182927f85d05546/rsibox-1.4.0-py3-none-macosx_13_0_universal2.whl", hash = "sha256:86bee0263a182020c9f1a98571340afee38b1294bc5107399006e201c132baab", size = 7572216, upload-time = "2026-12-11T19:04:43.205Z" },
+    { url = "https://files.pythonhosted.org/packages/30/3e/fcb4450ae3185094eac78948ba50d50635bbd75e9eaa8ad6f081261171fe/rsibox-1.4.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:d34cc829e3ad2f32a64301e5a6399ff1254bc284a54e46d3e652cc6fcf3872cf", size = 3507174, upload-time = "2026-12-11T19:04:47.003Z" },
+    { url = "https://files.pythonhosted.org/packages/15/da/ed14e9427d1d295e01cd83c534768bfbcba6d8e65696e9fd195584671d87/rsibox-1.4.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.musllinux_1_1_x86_64.whl", hash = "sha256:64d14dfee8b6f03e5112dd2907509f856176aebf51c696dded3a913af630fe1b", size = 3907327, upload-time = "2026-12-11T19:04:50.363Z" },
+    { url = "https://files.pythonhosted.org/packages/60/c7/db09c27dc93bfc6013b966c2c97786768e8034358e1164e43b12a6f0bb27/rsibox-1.4.0-py3-none-win_amd64.whl", hash = "sha256:75875ada149a087f8454f721fb21683f796577b3da74e542c0582616c7b5239f", size = 4007979, upload-time = "2026-12-11T19:04:53.865Z" },
+]
 
 [[package]]
 name = "rsibox-jupyter"
@@ -1987,7 +1994,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "pyzmq", specifier = ">=26.0.0" },
-    { name = "rsibox", git = "https://github.com/BakeLab/rsibox_sdk.git?subdirectory=python&rev=40266b7f4f9ee4a7a8d419d79c3745b8fbabc220" },
+    { name = "rsibox", specifier = ">=1.4.0,<2" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.15.0" },
     { name = "traitlets", specifier = ">=5.14.0" },
     { name = "websockets", specifier = ">=13.0" },
