@@ -42,6 +42,7 @@ _MAX_READY_LINE_LEN = 64 * 1024
 
 _PENDING_SANDBOX_STATES = frozenset({"requested", "queued", "scheduled", "creating"})
 _VALID_ACCELERATOR_CLASSES = frozenset({"cuda", "rocm", "xpu", "mps"})
+_VALID_SANDBOX_NETWORKS = frozenset({"gateway", "none"})
 _JUPYTER_TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -213,16 +214,37 @@ def validate_jupyter_port(port: int | None) -> int:
     return effective
 
 
+def _validate_abs_posix_path(raw: str, field_name: str) -> str:
+    if any(ch in raw for ch in ("\\", "\x00", "\r", "\n")):
+        raise ValueError(f"{field_name} must be a clean absolute POSIX path")
+    cleaned = posixpath.normpath(raw)
+    if not cleaned.startswith("/"):
+        raise ValueError(f"{field_name} must be an absolute POSIX path")
+    return cleaned
+
+
 def validate_jupyter_workspace(workspace: str | None) -> str:
     """Validate and clean the absolute POSIX workspace path inside the sandbox."""
     if workspace is None or workspace == "":
         return DEFAULT_JUPYTER_WORKSPACE
-    if any(ch in workspace for ch in ("\\", "\x00", "\r", "\n")):
-        raise ValueError("workspace must be a clean absolute POSIX path")
-    cleaned = posixpath.normpath(workspace)
-    if not cleaned.startswith("/"):
-        raise ValueError("workspace must be an absolute POSIX path")
-    return cleaned
+    return _validate_abs_posix_path(workspace, "workspace")
+
+
+def validate_jupyter_python_path(python_path: str | None) -> str | None:
+    """Validate and clean an optional absolute guest Python interpreter path."""
+    if python_path is None or not python_path.strip():
+        return None
+    return _validate_abs_posix_path(python_path.strip(), "python_path")
+
+
+def validate_jupyter_network(network: str | None) -> str:
+    """Validate and normalize the sandbox network mode (``gateway`` or ``none``)."""
+    if network is None or not network.strip():
+        return "gateway"
+    normalized = network.strip().lower()
+    if normalized not in _VALID_SANDBOX_NETWORKS:
+        raise ValueError(f"unsupported network mode {network!r} (expected gateway or none)")
+    return normalized
 
 
 def parse_jupyter_ready_output(raw: str) -> tuple[str, bool]:
@@ -500,6 +522,7 @@ class JupyterConnectionInfo:
     port: int = DEFAULT_JUPYTER_PORT
     region: str | None = None
     workspace: str = DEFAULT_JUPYTER_WORKSPACE
+    python_path: str | None = None
     created: bool = False
     reused: bool = False
 
@@ -508,7 +531,7 @@ class JupyterConnectionInfo:
             f"JupyterConnectionInfo(box_id={self.box_id!r}, url={self.url!r}, "
             f"ws_url={self.ws_url!r}, token={REDACTED!r}, "
             f"port={self.port!r}, region={self.region!r}, workspace={self.workspace!r}, "
-            f"created={self.created!r}, reused={self.reused!r})"
+            f"python_path={self.python_path!r}, created={self.created!r}, reused={self.reused!r})"
         )
 
     def close(self) -> None:
@@ -536,6 +559,8 @@ class JupyterConnectionInfo:
         }
         if self.region is not None:
             out["region"] = self.region
+        if self.python_path is not None:
+            out["python_path"] = self.python_path
         return out
 
 
@@ -635,12 +660,16 @@ class RSIBoxCLI:
         port: int,
         workspace: str,
         no_install: bool,
+        python_path: str | None = None,
     ) -> tuple[str, bool]:
         install_mode = "no-install" if no_install else "auto"
         script = load_jupyter_remote_script()
+        cmd = ["sh", "-c", script, "rsibox-jupyter", str(port), workspace, install_mode]
+        if python_path is not None:
+            cmd.append(python_path)
         result = client.run(
             box_id,
-            ["sh", "-c", script, "rsibox-jupyter", str(port), workspace, install_mode],
+            cmd,
             cwd="/",
             env={"HOME": "/root", "NO_COLOR": "1"},
             user="root",
@@ -891,19 +920,23 @@ class RSIBoxCLI:
         life: str | None = None,
         name: str | None = None,
         region: str | None = None,
+        network: str | None = None,
         idempotency_key: str | None = None,
         port: int | None = None,
         workspace: str | None = None,
+        python_path: str | None = None,
         no_install: bool = False,
     ) -> JupyterConnectionInfo:
         """Create or attach to a Linux RSIBox sandbox and bootstrap headless ``jupyter-server``."""
         _ = region  # Placement region is server-assigned metadata in the 1.4.0 public API.
         effective_port = validate_jupyter_port(port)
         effective_workspace = validate_jupyter_workspace(workspace)
+        effective_python = validate_jupyter_python_path(python_path)
 
         created = not bool(box_id)
         spec: dict[str, Any] | None = None
         if created:
+            effective_network = validate_jupyter_network(network)
             effective_cores = DEFAULT_JUPYTER_CORES if cores is None else int(cores)
             if isinstance(cores, bool) or effective_cores < 1:
                 raise ValueError("cores must be a positive integer")
@@ -914,7 +947,7 @@ class RSIBoxCLI:
 
             spec = {
                 "runtime": "sandbox-vm",
-                "network": "gateway",
+                "network": effective_network,
                 "cpu": {
                     "vcpus": effective_cores,
                     "memory_mb": effective_memory_mb,
@@ -964,6 +997,7 @@ class RSIBoxCLI:
                 port=effective_port,
                 workspace=effective_workspace,
                 no_install=no_install,
+                python_path=effective_python,
             )
             forward = client.connect_sandbox_port(resolved_id, effective_port)
             forward.__enter__()
@@ -993,6 +1027,7 @@ class RSIBoxCLI:
             port=effective_port,
             region=resolved_region,
             workspace=effective_workspace,
+            python_path=effective_python,
             created=created,
             reused=reused,
         )
@@ -1103,9 +1138,11 @@ class RSIBoxCLI:
         life: str | None = None,
         name: str | None = None,
         region: str | None = None,
+        network: str | None = None,
         idempotency_key: str | None = None,
         port: int | None = None,
         workspace: str | None = None,
+        python_path: str | None = None,
         no_install: bool = False,
     ) -> JupyterConnectionInfo:
         lock = threading.Lock()
@@ -1123,9 +1160,11 @@ class RSIBoxCLI:
                 life=life,
                 name=name,
                 region=region,
+                network=network,
                 idempotency_key=idempotency_key,
                 port=port,
                 workspace=workspace,
+                python_path=python_path,
                 no_install=no_install,
             )
             with lock:

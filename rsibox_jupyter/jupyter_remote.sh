@@ -1,5 +1,5 @@
 #!/bin/sh
-# Headless Jupyter server bootstrap executed inside an Arch Linux Box as root.
+# Headless Jupyter server bootstrap executed inside a Linux Box as root.
 # No local credentials are forwarded; authentication uses a 256-bit hex token
 # stored atomically in a 0600 file and passed to jupyter-server via JUPYTER_TOKEN.
 set -eu
@@ -8,6 +8,7 @@ umask 077
 PORT="${1:-}"
 WORKSPACE="${2:-}"
 INSTALL_MODE="${3:-auto}"
+EXPLICIT_PYTHON="${4:-}"
 
 case "$PORT" in
   ''|*[!0-9]*)
@@ -31,6 +32,16 @@ esac
 if [ "$INSTALL_MODE" != "auto" ] && [ "$INSTALL_MODE" != "no-install" ]; then
   echo "Invalid install mode: $INSTALL_MODE" >&2
   exit 1
+fi
+
+if [ -n "$EXPLICIT_PYTHON" ]; then
+  case "$EXPLICIT_PYTHON" in
+    /*) ;;
+    *)
+      echo "Python path must be an absolute path: $EXPLICIT_PYTHON" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 STATE_DIR="/run/rsibox-jupyter"
@@ -94,28 +105,83 @@ if [ -r "$TOKEN_FILE" ]; then
   fi
 fi
 
-# Use the guest's package repositories and system Python, like package-set.
-if [ ! -f /etc/arch-release ] || ! command -v pacman >/dev/null 2>&1; then
-  echo "Jupyter bootstrap requires an Arch Linux Box" >&2
-  exit 1
-fi
-
-system_jupyter_ready() {
-  pacman -Q jupyter-server python-ipykernel >/dev/null 2>&1 &&
-    /usr/bin/python -c 'import jupyter_server, ipykernel' >/dev/null 2>&1
+python_ready() {
+  py="$1"
+  [ -x "$py" ] && "$py" -c 'import jupyter_server, ipykernel' >/dev/null 2>&1
 }
 
-if ! system_jupyter_ready; then
+VENV_DIR="/opt/rsibox-jupyter/venv"
+SELECTED_PYTHON=""
+
+find_jupyter_python() {
+  if [ -n "$EXPLICIT_PYTHON" ]; then
+    if python_ready "$EXPLICIT_PYTHON"; then
+      SELECTED_PYTHON="$EXPLICIT_PYTHON"
+      return 0
+    fi
+    return 1
+  fi
+  if [ -f /etc/arch-release ] && command -v pacman >/dev/null 2>&1; then
+    if python_ready /usr/bin/python; then
+      SELECTED_PYTHON="/usr/bin/python"
+      return 0
+    fi
+    return 1
+  fi
+  for cand in "$VENV_DIR/bin/python" "/usr/bin/python3" "$(command -v python3 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && python_ready "$cand"; then
+      SELECTED_PYTHON="$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_pip_packages() {
+  target_py="$1"
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$target_py" jupyter-server ipykernel >&2
+    return $?
+  fi
+  "$target_py" -m pip install --no-cache-dir jupyter-server ipykernel >&2
+}
+
+if ! find_jupyter_python; then
   if [ "$INSTALL_MODE" = "no-install" ]; then
-    echo "Arch packages jupyter-server and python-ipykernel are required; rerun without no_install to install them" >&2
+    echo "Required Jupyter packages are not installed in this Box; rerun without no_install to install them" >&2
     exit 1
   fi
-  echo "Installing Arch packages jupyter-server and python-ipykernel..." >&2
-  # Refresh metadata and install only these packages and their dependencies.
-  pacman -Sy --noconfirm >&2
-  pacman -S --needed --noconfirm -- jupyter-server python-ipykernel >&2
-  if ! system_jupyter_ready; then
-    echo "Arch Jupyter packages are installed, but system Python cannot import them" >&2
+  if [ -n "$EXPLICIT_PYTHON" ]; then
+    if [ ! -x "$EXPLICIT_PYTHON" ]; then
+      echo "Explicit Python interpreter is not executable: $EXPLICIT_PYTHON" >&2
+      exit 1
+    fi
+    echo "Installing Jupyter packages into $EXPLICIT_PYTHON..." >&2
+    install_pip_packages "$EXPLICIT_PYTHON"
+  elif [ -f /etc/arch-release ] && command -v pacman >/dev/null 2>&1; then
+    echo "Installing Arch packages jupyter-server and python-ipykernel..." >&2
+    # Refresh metadata and install only these packages and their dependencies.
+    pacman -Sy --noconfirm >&2
+    pacman -S --needed --noconfirm -- jupyter-server python-ipykernel >&2
+  else
+    echo "Installing Jupyter packages into $VENV_DIR..." >&2
+    mkdir -p "$(dirname "$VENV_DIR")"
+    if command -v uv >/dev/null 2>&1; then
+      uv venv "$VENV_DIR" >&2
+      install_pip_packages "$VENV_DIR/bin/python"
+    elif command -v python3 >/dev/null 2>&1; then
+      if python3 -m venv "$VENV_DIR" >&2 2>/dev/null; then
+        install_pip_packages "$VENV_DIR/bin/python"
+      else
+        python3 -m pip install --break-system-packages --no-cache-dir jupyter-server ipykernel >&2
+      fi
+    else
+      echo "Neither uv nor python3 is installed in this Box; cannot install Jupyter" >&2
+      exit 1
+    fi
+  fi
+  if ! find_jupyter_python; then
+    echo "Jupyter package installation completed, but Python could not import jupyter_server and ipykernel" >&2
     exit 1
   fi
 fi
@@ -140,7 +206,7 @@ mkdir -p "$WORKSPACE"
 chmod 600 "$LOG_FILE"
 
 launch_server() {
-  set -- /usr/bin/python -m jupyter_server
+  set -- "$SELECTED_PYTHON" -m jupyter_server
   set -- "$@" \
     --ServerApp.ip=127.0.0.1 \
     "--ServerApp.port=$PORT" \

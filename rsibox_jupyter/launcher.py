@@ -54,6 +54,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional target region slug when creating a new sandbox.",
     )
     parser.add_argument(
+        "--network",
+        default=os.environ.get("RSIBOX_JUPYTER_NETWORK", ""),
+        help="Sandbox network mode when creating a new sandbox (gateway or none).",
+    )
+    parser.add_argument(
+        "--python",
+        dest="python_path",
+        default=os.environ.get("RSIBOX_JUPYTER_PYTHON", ""),
+        help="Optional absolute guest Python interpreter path (e.g. /root/.venv/bin/python).",
+    )
+    parser.add_argument(
         "--kernel-name",
         default=os.environ.get("RSIBOX_JUPYTER_KERNEL_NAME", "python3"),
         help="Remote kernelspec name to launch inside the sandbox.",
@@ -73,6 +84,8 @@ async def run_launcher(
     box_id: str | None = None,
     accelerator: str | None = None,
     region: str | None = None,
+    network: str | None = None,
+    python_path: str | None = None,
     kernel_name: str = "python3",
     auto_stop: bool = False,
     cli: RSIBoxCLI | None = None,
@@ -94,11 +107,13 @@ async def run_launcher(
 
     rsibox = cli or RSIBoxCLI(project=os.environ.get("RSIBOX_PROJECT") or None)
     if box_id:
-        conn = await rsibox.astart_jupyter(box_id)
+        conn = await rsibox.astart_jupyter(box_id, python_path=python_path or None)
     else:
         conn = await rsibox.astart_jupyter(
             accelerator=accelerator or None,
             region=region or None,
+            network=network or None,
+            python_path=python_path or None,
         )
 
     remote_kernel_id: str | None = None
@@ -206,6 +221,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 box_id=args.box_id or None,
                 accelerator=args.accelerator or None,
                 region=args.region or None,
+                network=args.network or None,
+                python_path=args.python_path or None,
                 kernel_name=args.kernel_name,
                 auto_stop=bool(args.auto_stop),
             )

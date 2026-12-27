@@ -26,6 +26,8 @@ from rsibox_jupyter.cli import (
     parse_jupyter_ready_output,
     parse_size_mib,
     redact_secrets,
+    validate_jupyter_network,
+    validate_jupyter_python_path,
 )
 
 
@@ -297,6 +299,17 @@ def test_parsers_and_validators() -> None:
     with pytest.raises(RSIBoxCLIError, match="invalid jupyter authentication token"):
         parse_jupyter_ready_output('RSIBOX_JUPYTER_READY {"token":"short","reused":false}')
 
+    assert validate_jupyter_python_path(None) is None
+    assert validate_jupyter_python_path("  ") is None
+    assert validate_jupyter_python_path("/root/.venv/bin/python") == "/root/.venv/bin/python"
+    with pytest.raises(ValueError, match="absolute POSIX path"):
+        validate_jupyter_python_path("python3")
+
+    assert validate_jupyter_network(None) == "gateway"
+    assert validate_jupyter_network("NONE") == "none"
+    with pytest.raises(ValueError, match="unsupported network mode"):
+        validate_jupyter_network("public")
+
 
 def test_parse_box_info_sdk_shape() -> None:
     box_sdk = BoxInfo.from_dict(
@@ -471,6 +484,41 @@ def test_start_jupyter_attach_reuses_token_and_custom_guest_port() -> None:
     assert ("connect_sandbox_port", ("sbx_existing", 9999)) in sdk.calls
     conn.close()
     assert sdk.forward.closed
+
+
+def test_start_jupyter_custom_python_and_network_none() -> None:
+    token = "0123456789abcdef" * 4
+    sdk = _MockSDKClient(project="ml-team")
+    sdk.create_result = _sample_running_sandbox("sbx_airgap", state="running", network="none")
+    sdk.run_result = RunResult(
+        exec_id="exec_py",
+        run_id="run_py",
+        state="done",
+        exit_code=0,
+        oom_killed=False,
+        stdout=f'RSIBOX_JUPYTER_READY {{"token":"{token}","reused":false}}\n',
+        stderr="",
+    )
+
+    cli = RSIBoxCLI(client=sdk)  # type: ignore[arg-type]
+    conn = cli.start_jupyter(
+        network="none",
+        python_path="/root/.venv/bin/python",
+        no_install=True,
+    )
+
+    assert conn.python_path == "/root/.venv/bin/python"
+    assert conn.to_public_dict()["python_path"] == "/root/.venv/bin/python"
+    create_call = next(payload for name, payload in sdk.calls if name == "create_sandbox")
+    assert create_call["spec"]["network"] == "none"
+    run_call = next(payload for name, payload in sdk.calls if name == "run")
+    assert run_call["cmd"][3:] == [
+        "rsibox-jupyter",
+        "8888",
+        "/root/workspace",
+        "no-install",
+        "/root/.venv/bin/python",
+    ]
 
 
 @pytest.mark.asyncio
