@@ -29,6 +29,12 @@ def env_bool(name: str, *, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _extract_port(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
 def kernel_api_url(base_url: str, kernel_id: str, suffix: str = "") -> str:
     """Build ``{base}/api/kernels/{id}{suffix}`` with the kernel ID safely path-encoded."""
     return f"{base_url.rstrip('/')}/api/kernels/{quote(kernel_id, safe='')}{suffix}"
@@ -218,10 +224,10 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         port_keys = ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")
         km = self.parent
         if km is not None:
-            ports = {port_key: int(getattr(km, port_key, 0) or 0) for port_key in port_keys}
+            ports = {port_key: _extract_port(getattr(km, port_key, 0)) for port_key in port_keys}
         else:
             ports = {
-                port_key: int(self.connection_info.get(port_key, 0) or 0)
+                port_key: _extract_port(self.connection_info.get(port_key, 0))
                 for port_key in port_keys
             }
 

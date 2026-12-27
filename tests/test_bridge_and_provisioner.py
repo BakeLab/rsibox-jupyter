@@ -792,7 +792,9 @@ async def test_provisioner_preserves_nonzero_ports_on_restart() -> None:
 
 
 @pytest.mark.asyncio
-async def test_provisioner_info_round_trips_and_cleanup_handles_cancellation() -> None:
+async def test_provisioner_info_round_trips_and_cleanup_handles_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class _ClosableForward:
         def __init__(self) -> None:
             self.closed = False
@@ -848,8 +850,8 @@ async def test_provisioner_info_round_trips_and_cleanup_handles_cancellation() -
         _ = (c, kid)
         raise asyncio.CancelledError
 
-    prov._pre_launch = _fail_pre_launch  # type: ignore[method-assign]
-    prov._delete_remote_kernel = _cancel_delete  # type: ignore[method-assign]
+    monkeypatch.setattr(prov, "_pre_launch", _fail_pre_launch)
+    monkeypatch.setattr(prov, "_delete_remote_kernel", _cancel_delete)
     with pytest.raises(asyncio.CancelledError):
         await prov.pre_launch()
     assert fwd.closed is True
