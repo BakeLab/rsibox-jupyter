@@ -16,6 +16,7 @@ import pytest
 import websockets
 import zmq
 import zmq.asyncio
+from jupyter_client.manager import KernelManager
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
@@ -707,7 +708,7 @@ async def test_provisioner_reports_dead_kernel_when_remote_kernel_disappears() -
 
 
 @pytest.mark.asyncio
-async def test_provisioner_preserves_nonzero_ports_on_restart() -> None:
+async def test_provisioner_preserves_nonzero_ports_on_restart(tmp_path: Path) -> None:
     token = "e" * 64
     rest_server = MockJupyterRESTServer(token=token, kernel_id="kern-ports")
     await rest_server.start()
@@ -718,45 +719,15 @@ async def test_provisioner_preserves_nonzero_ports_on_restart() -> None:
         token=token,
     )
 
-    class _FakeKernelManager:
-        def __init__(self, ports: dict[str, int]) -> None:
-            self.ip = "127.0.0.1"
-            self.transport = "tcp"
-            self.shell_port = ports["shell_port"]
-            self.iopub_port = ports["iopub_port"]
-            self.stdin_port = ports["stdin_port"]
-            self.control_port = ports["control_port"]
-            self.hb_port = ports["hb_port"]
-            self.wrote = 0
-
-        def write_connection_file(self, *, jupyter_session: str = "") -> None:
-            _ = jupyter_session
-            self.wrote += 1
-
-        def get_connection_info(self) -> dict[str, Any]:
-            return {
-                "ip": self.ip,
-                "transport": self.transport,
-                "shell_port": self.shell_port,
-                "iopub_port": self.iopub_port,
-                "stdin_port": self.stdin_port,
-                "control_port": self.control_port,
-                "hb_port": self.hb_port,
-                "signature_scheme": "hmac-sha256",
-                "key": b"restart-key",
-            }
-
     try:
         preset = allocate_loopback_ports(5, "127.0.0.1")
-        km = _FakeKernelManager(
-            {
-                "shell_port": preset[0],
-                "iopub_port": preset[1],
-                "stdin_port": preset[2],
-                "control_port": preset[3],
-                "hb_port": preset[4],
-            }
-        )
+        conn_file = tmp_path / "restart-kernel.json"
+        km = KernelManager(connection_file=str(conn_file))
+        km.shell_port = preset[0]
+        km.iopub_port = preset[1]
+        km.stdin_port = preset[2]
+        km.control_port = preset[3]
+        km.hb_port = preset[4]
         provisioner = RSIBoxKernelProvisioner(cli=FakeCLI(conn), parent=km)
         await provisioner.pre_launch()
         assert (
@@ -766,7 +737,7 @@ async def test_provisioner_preserves_nonzero_ports_on_restart() -> None:
             provisioner.connection_info["control_port"],
             provisioner.connection_info["hb_port"],
         ) == tuple(preset)
-        assert km.wrote == 1
+        assert conn_file.is_file()
         await provisioner.cleanup(restart=True)
 
         # Standalone provisioner (parent=None) also preserves existing non-zero ports.
