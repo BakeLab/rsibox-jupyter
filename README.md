@@ -1,16 +1,21 @@
 # rsibox-jupyter
 
-Manage RSIBox sandbox files and inspect remote resources from Jupyter.
+Official Jupyter ecosystem extension (`KernelProvisionerBase` + Jupyter Server v2 + JupyterLab 4) for [RSIBox](https://rsibox.ai) GPU sandboxes.
+
+Run your **local** JupyterLab 4, Notebook 7+, `jupyter console`, `nbconvert`, or `papermill` directly against remote RSIBox GPU sandboxes over **a single multiplexed authenticated WebSocket** through the SDK's authenticated private node port connection — with zero browser redirects, zero public ingress required, and automatic kernelspec discovery.
 
 ## Features
 
-- A JupyterLab 4 sidebar shows the sandbox you select, including its status, GPU, region, CPU and memory.
-- `%rsibox_push` uploads a local file to a sandbox.
-- `%rsibox_pull` downloads a sandbox file.
-- `%rsibox_gpu` shows sandbox details and GPU status.
-- Authentication and project selection reuse the official `rsibox` SDK, your saved `rsibox login` session, or `RSIBOX_API_KEY` and `RSIBOX_PROJECT`.
-
-Notebook cells run in the kernel you select, normally your local Python kernel. Use the RSIBox CLI or website to create a sandbox before using the file and GPU commands.
+- **Zero registration required**: Installing `rsibox-jupyter` automatically registers:
+  - `rsibox-provisioner` (`jupyter_client.kernel_provisioners` entry point)
+  - `RSIBox GPU (Python 3)` and `RSIBox CPU (Python 3)` kernelspecs
+  - `rsibox_jupyter` Jupyter Server v2 extension (`/rsibox/*`)
+  - Prebuilt JupyterLab 4 sidebar to list, create, and attach sandboxes to notebooks
+- **Single-WebSocket local ZMQ bridge**: Bridges 5 local loopback ZMQ sockets (`shell`, `iopub`, `stdin`, `control`, `hb`) to 1 authenticated remote channel using `v1.kernel.websocket.jupyter.org` binary framing (WebSocket v1 required), `30s` WebSocket keepalive pings, local heartbeat responses, and exponential-backoff auto-reconnect across Wi-Fi blips or laptop sleep without dropping GPU VRAM.
+- **Powered by the official `rsibox` Python SDK (`>=1.5.0`)**: Uses [`rsibox`](https://github.com/BakeLab/rsibox_sdk) (`RsiboxClient.connect_sandbox_port`) directly with TLS certificate pinning and automatic 30-minute lease renewal. Reuses saved `rsibox login` / `rsibox project use` credentials or `RSIBOX_API_KEY` / `RSIBOX_PROJECT` / `RSIBOX_API_URL`, and bootstraps a headless `jupyter-server` inside the sandbox (idempotently reusing running servers and tokens on re-attach). Secret tokens are sent strictly via `Authorization: token <token>` headers and redacted from errors and logs.
+- **Safe sandbox lifecycle**: Shutting down a kernel only terminates the remote kernel (`DELETE /api/kernels/{id}`) and leaves your sandbox and files intact unless `auto_stop_on_shutdown=True` is explicitly configured.
+- **Universal fallback**: Includes `python -m rsibox_jupyter.launcher -f {connection_file}` for frontends that invoke `kernel.json` `argv` directly.
+- **IPython magics**: `%rsibox_push`, `%rsibox_pull`, and `%rsibox_gpu` backed directly by the `rsibox` Python SDK.
 
 ## Install
 
@@ -18,31 +23,44 @@ Requires Python 3.11 or newer. In the environment used by Jupyter:
 
 ```bash
 pip install --upgrade rsibox-jupyter 'jupyterlab>=4,<5'
+jupyter kernelspec list
 jupyter server extension list
 jupyter labextension list
 jupyter lab
 ```
 
-The wheel includes the JupyterLab sidebar; Node.js is not needed to install it.
-The IPython magics also work in Notebook 7 and other IPython frontends.
+The wheel includes the prebuilt JupyterLab sidebar; Node.js is not needed to install it.
+The kernel provisioner and IPython magics also work in Notebook 7+, `jupyter console`, `nbconvert`, and `papermill`.
 
-Open the **RSIBox** sidebar, enter an existing **Sandbox ID**, and press **View**. **Refresh** updates that sandbox; **Clear** removes the selection. The sidebar starts empty and keeps your selection only until the page is reloaded.
+## Quickstart
 
-The sidebar selection controls only the displayed status. In each notebook kernel, select the target separately with `--box SANDBOX_ID` or `RSIBOX_JUPYTER_BOX_ID`, as shown below.
+### JupyterLab 4 / Notebook 7+
 
-## Files and GPU status
+Select **RSIBox GPU (Python 3)** or **RSIBox CPU (Python 3)** from the Launcher, or open the **RSIBox** sidebar to attach to an existing sandbox or click **+ GPU Box** to create and attach a fresh GPU sandbox.
 
-In a notebook using a local Python kernel, load the magics and set a sandbox ID:
+### Headless execution (`nbconvert` / `papermill`)
+
+```bash
+jupyter nbconvert --to notebook --execute train.ipynb \
+  --ExecutePreprocessor.kernel_name=rsibox-gpu
+papermill train.ipynb train-out.ipynb -k rsibox-gpu
+```
+
+### Attaching to an existing sandbox
+
+```bash
+RSIBOX_JUPYTER_BOX_ID=sbx_01j... jupyter console --kernel rsibox-gpu
+```
+
+### Files and GPU status
 
 ```python
 %load_ext rsibox_jupyter.magics
 %env RSIBOX_JUPYTER_BOX_ID=SANDBOX_ID
-%rsibox_push ./dataset.parquet /tmp/dataset.parquet
-%rsibox_pull /tmp/dataset.parquet ./dataset-copy.parquet
+%rsibox_push ./dataset.parquet /root/workspace/dataset.parquet
+%rsibox_pull /root/workspace/checkpoint.pt ./checkpoint.pt
 %rsibox_gpu
 ```
-
-Replace `SANDBOX_ID` with an existing sandbox ID and choose an existing local file for upload. Alternatively, pass `--box SANDBOX_ID` to each magic.
 
 ## Development
 
@@ -59,8 +77,6 @@ uv build
 ```
 
 `make lint` runs Ruff correctness/security checks, strict Mypy, shell syntax checks, ESLint with type-aware rules, and TypeScript type checking. CI uses the same `lint-python` and `lint-frontend` targets.
-
-Release wheels require the built frontend. CI checks Python 3.11 and 3.14 and builds both the frontend and Python distributions.
 
 ## License
 
