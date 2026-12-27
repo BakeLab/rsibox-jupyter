@@ -12,12 +12,12 @@ import posixpath
 import re
 import tempfile
 import threading
-import urllib.error
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
+import httpx
 from rsibox import (
     ExecWaitTimeout,
     RsiboxAPIError,
@@ -40,7 +40,7 @@ JUPYTER_BOOTSTRAP_TIMEOUT_S = 600
 JUPYTER_READY_PREFIX = "RSIBOX_JUPYTER_READY "
 _MAX_READY_LINE_LEN = 64 * 1024
 
-_PENDING_SANDBOX_STATES = frozenset({"requested", "queued", "scheduled", "creating"})
+_PENDING_SANDBOX_STATES = frozenset({"requested", "queued", "scheduled", "creating", "starting"})
 _VALID_ACCELERATOR_CLASSES = frozenset({"cuda", "rocm", "xpu", "mps"})
 _VALID_SANDBOX_NETWORKS = frozenset({"gateway", "none"})
 _JUPYTER_TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -245,6 +245,14 @@ def validate_jupyter_network(network: str | None) -> str:
     if normalized not in _VALID_SANDBOX_NETWORKS:
         raise ValueError(f"unsupported network mode {network!r} (expected gateway or none)")
     return normalized
+
+
+def _http_to_ws_url(url: str) -> str:
+    if url.startswith("https://"):
+        return "wss://" + url.removeprefix("https://")
+    if url.startswith("http://"):
+        return "ws://" + url.removeprefix("http://")
+    raise RSIBoxCLIError(f"unsupported Jupyter forward URL scheme: {url!r}")
 
 
 def parse_jupyter_ready_output(raw: str) -> tuple[str, bool]:
@@ -584,6 +592,8 @@ class RSIBoxCLI:
         client_factory: Callable[..., RsiboxClient] | None = None,
     ) -> None:
         self._client = client
+        self._owns_client = client is None
+        self._client_lock = threading.Lock()
         self.base_url = base_url
         self._api_key = api_key
         self.project = project
@@ -591,20 +601,35 @@ class RSIBoxCLI:
         self._client_factory = client_factory or RsiboxClient
 
     def _get_client(self) -> RsiboxClient:
-        if self._client is None:
-            try:
-                self._client = self._client_factory(
-                    base_url=self.base_url,
-                    api_key=self._api_key,
-                    project=self.project,
-                    timeout_s=min(float(self.timeout), 60.0),
-                )
-            except (FileNotFoundError, ValueError, OSError) as exc:
-                raise RSIBoxCLIError(
-                    str(exc),
-                    secrets=(self._api_key,) if self._api_key else (),
-                ) from exc
-        return self._client
+        with self._client_lock:
+            if self._client is None:
+                try:
+                    self._client = self._client_factory(
+                        base_url=self.base_url,
+                        api_key=self._api_key,
+                        project=self.project,
+                        timeout_s=min(float(self.timeout), 60.0),
+                    )
+                except (FileNotFoundError, ValueError, OSError) as exc:
+                    raise RSIBoxCLIError(
+                        str(exc),
+                        secrets=(self._api_key,) if self._api_key else (),
+                    ) from exc
+            return self._client
+
+    def close(self) -> None:
+        """Close the underlying SDK client if created and owned by this wrapper."""
+        with self._client_lock:
+            client = self._client
+            if not self._owns_client or client is None:
+                return
+            self._client = None
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
 
     def _wrap_error(self, exc: Exception, *, secrets: Iterable[str] = ()) -> RSIBoxCLIError:
         if isinstance(exc, RSIBoxCLIError):
@@ -682,7 +707,7 @@ class RSIBoxCLI:
                 if result.exit_code is not None
                 else f"ended in state {result.state!r}"
             )
-            msg = f"jupyter bootstrap {code_part}"
+            msg = f"jupyter bootstrap on box {box_id} {code_part}"
             if detail:
                 msg = f"{msg}: {detail}"
             raise RSIBoxCLIError(
@@ -706,7 +731,7 @@ class RSIBoxCLI:
                 limit=limit,
                 state=list(states) if states else None,
             )
-        except (RsiboxAPIError, urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+        except (RsiboxAPIError, httpx.HTTPError, TimeoutError, OSError, RuntimeError) as exc:
             raise self._wrap_error(exc) from exc
         items = resp.get("items") or []
         return [BoxInfo.from_dict(item) for item in items if isinstance(item, Mapping)]
@@ -715,7 +740,7 @@ class RSIBoxCLI:
         client = self._get_client()
         try:
             payload = client.get_sandbox(box_id)
-        except (RsiboxAPIError, urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+        except (RsiboxAPIError, httpx.HTTPError, TimeoutError, OSError, RuntimeError) as exc:
             raise self._wrap_error(exc) from exc
         if not isinstance(payload, Mapping):
             raise RSIBoxCLIError("get_sandbox returned a non-object response")
@@ -725,14 +750,14 @@ class RSIBoxCLI:
         client = self._get_client()
         try:
             client.stop_sandbox(box_id)
-        except (RsiboxAPIError, urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+        except (RsiboxAPIError, httpx.HTTPError, TimeoutError, OSError, RuntimeError) as exc:
             raise self._wrap_error(exc) from exc
 
     def list_projects(self) -> list[dict[str, Any]]:
         client = self._get_client()
         try:
             resp = client.list_projects()
-        except (RsiboxAPIError, urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+        except (RsiboxAPIError, httpx.HTTPError, TimeoutError, OSError, RuntimeError) as exc:
             raise self._wrap_error(exc) from exc
         return [dict(item) for item in (resp.get("items") or []) if isinstance(item, Mapping)]
 
@@ -741,7 +766,7 @@ class RSIBoxCLI:
         try:
             slug = self._resolve_project_slug(client, project)
             resp = client.get_project_offers(slug)
-        except (RsiboxAPIError, urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+        except (RsiboxAPIError, httpx.HTTPError, TimeoutError, OSError, RuntimeError) as exc:
             raise self._wrap_error(exc) from exc
         return dict(resp)
 
@@ -769,7 +794,7 @@ class RSIBoxCLI:
             )
         except (
             RsiboxAPIError,
-            urllib.error.URLError,
+            httpx.HTTPError,
             TimeoutError,
             OSError,
             ValueError,
@@ -797,6 +822,8 @@ class RSIBoxCLI:
         source: str,
         destination: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
+        if "\\" in source or "\x00" in source:
+            raise ValueError("remote source path must not contain backslashes or NUL bytes")
         default_name = posixpath.basename(source.rstrip("/"))
         if default_name in {"", ".", ".."}:
             default_name = "download"
@@ -817,7 +844,7 @@ class RSIBoxCLI:
             tmp_path = None
         except (
             RsiboxAPIError,
-            urllib.error.URLError,
+            httpx.HTTPError,
             TimeoutError,
             OSError,
             ValueError,
@@ -853,7 +880,7 @@ class RSIBoxCLI:
         client = self._get_client()
         try:
             status = client.get_sandbox_gpu_status(box_id)
-        except (RsiboxAPIError, urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+        except (RsiboxAPIError, httpx.HTTPError, TimeoutError, OSError, RuntimeError) as exc:
             raise self._wrap_error(exc) from exc
         return _format_gpu_status(status)
 
@@ -882,7 +909,7 @@ class RSIBoxCLI:
         except (
             RsiboxAPIError,
             ExecWaitTimeout,
-            urllib.error.URLError,
+            httpx.HTTPError,
             TimeoutError,
             OSError,
             RuntimeError,
@@ -902,7 +929,7 @@ class RSIBoxCLI:
         except (
             RsiboxAPIError,
             ExecWaitTimeout,
-            urllib.error.URLError,
+            httpx.HTTPError,
             TimeoutError,
             OSError,
             RuntimeError,
@@ -962,6 +989,7 @@ class RSIBoxCLI:
                 spec["accelerator"] = accel_req
 
         client = self._get_client()
+        resolved_id: str | None = box_id
         try:
             if spec is not None:
                 box: Mapping[str, Any] = client.create_sandbox(
@@ -1000,37 +1028,53 @@ class RSIBoxCLI:
                 python_path=effective_python,
             )
             forward = client.connect_sandbox_port(resolved_id, effective_port)
-            forward.__enter__()
+            try:
+                forward.__enter__()
+                base_url = forward.url
+                ws_url = _http_to_ws_url(base_url)
+                region_val = box.get("region")
+                resolved_region = (
+                    str(region_val).strip()
+                    if isinstance(region_val, str) and region_val.strip()
+                    else None
+                )
+                return JupyterConnectionInfo(
+                    box_id=resolved_id,
+                    url=base_url,
+                    ws_url=ws_url,
+                    token=token,
+                    _forward=forward,
+                    port=effective_port,
+                    region=resolved_region,
+                    workspace=effective_workspace,
+                    python_path=effective_python,
+                    created=created,
+                    reused=reused,
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    forward.close()
+                raise
         except (
             RSIBoxCLIError,
             RsiboxAPIError,
             ExecWaitTimeout,
-            urllib.error.URLError,
+            httpx.HTTPError,
             TimeoutError,
             OSError,
             RuntimeError,
         ) as exc:
-            raise self._wrap_error(exc) from exc
-
-        base_url = forward.url
-        ws_url = "ws://" + base_url.removeprefix("http://")
-        region_val = box.get("region")
-        resolved_region = (
-            str(region_val).strip() if isinstance(region_val, str) and region_val.strip() else None
-        )
-        return JupyterConnectionInfo(
-            box_id=resolved_id,
-            url=base_url,
-            ws_url=ws_url,
-            token=token,
-            _forward=forward,
-            port=effective_port,
-            region=resolved_region,
-            workspace=effective_workspace,
-            python_path=effective_python,
-            created=created,
-            reused=reused,
-        )
+            wrapped = self._wrap_error(exc)
+            if resolved_id and resolved_id not in str(wrapped):
+                wrapped = RSIBoxCLIError(
+                    f"box {resolved_id}: {wrapped}",
+                    returncode=wrapped.returncode,
+                    argv=wrapped.argv,
+                    stderr=wrapped.stderr,
+                    status=wrapped.status,
+                    code=wrapped.code,
+                )
+            raise wrapped from exc
 
     # ---- Async methods (non-blocking wrappers around synchronous SDK calls) ----
 

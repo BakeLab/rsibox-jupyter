@@ -52,6 +52,12 @@ papermill train.ipynb train-out.ipynb -k rsibox-gpu
 RSIBOX_JUPYTER_BOX_ID=sbx_01j... jupyter console --kernel rsibox-gpu
 ```
 
+### Guest Python, air-gapped sandboxes, and non-Arch bootstrap
+
+- **`RSIBOX_JUPYTER_PYTHON`**: Set an absolute path inside the sandbox (for example `/root/.venv/bin/python` or a conda environment) to run `jupyter-server` and the kernel with that interpreter.
+- **`RSIBOX_JUPYTER_NETWORK`**: Controls sandbox networking on creation (`gateway` by default, or `none` for air-gapped sandboxes). When using `network=none`, pair with preinstalled Jupyter packages (`no_install=True` / `RSIBOX_JUPYTER_PYTHON`) because the sandbox has no outbound internet access.
+- **Guest bootstrap**: On Arch Linux sandboxes, the bootstrap script installs `jupyter-server` and `python-ipykernel` via `pacman` and runs `/usr/bin/python`. On non-Arch Linux distributions (Debian, Ubuntu, etc.), it creates or reuses an isolated virtual environment at `/opt/rsibox-jupyter/venv` (via `uv` or `python3 -m venv`, falling back to `pip` if needed) unless `RSIBOX_JUPYTER_PYTHON` is specified.
+
 ### Files and GPU status
 
 ```python

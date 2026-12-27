@@ -69,6 +69,12 @@ def test_bundled_jupyter_remote_bootstrap_script() -> None:
     assert "RSIBOX_JUPYTER_READY" in script
     assert "JUPYTER_TOKEN" in script
     assert "--ServerApp.ip=127.0.0.1" in script
+    assert "--noproxy" in script
+    assert "ProxyHandler" in script
+    assert "jupyter-server>=2.14.0,<3" in script
+    assert "mktemp" in script
+    assert "port-${PORT}.meta" in script
+    assert (ROOT / "rsibox_jupyter" / "py.typed").is_file()
 
 
 def test_server_config_and_extension_hooks() -> None:
@@ -107,6 +113,7 @@ def test_kernelspecs_valid() -> None:
 def test_frontend_package_json_valid() -> None:
     pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
     assert pkg["name"] == "@rsibox/jupyter"
+    assert pkg["license"] == "Apache-2.0 AND MIT"
     assert pkg["jupyterlab"]["extension"] is True
     assert pkg["jupyterlab"]["outputDir"] == "rsibox_jupyter/labextension"
     assert (ROOT / "src" / "index.ts").is_file()

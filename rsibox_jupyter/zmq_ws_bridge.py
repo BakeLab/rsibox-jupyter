@@ -344,9 +344,11 @@ class ZmqWsBridge:
             wire_frame = encode_ws_message(msg, subprotocol=subprotocol)
             try:
                 await ws.send(wire_frame)
-            except Exception:
-                # Preserve unsent message for automatic resend after reconnect.
-                self._pending_resend.insert(0, msg)
+            except BaseException:
+                # Preserve unsent message for automatic resend after reconnect, including
+                # when `_serve_connection` cancels `_ws_sender` on a dropped WebSocket.
+                if not self._stop_event.is_set():
+                    self._pending_resend.insert(0, msg)
                 raise
 
     async def _ws_receiver(self, ws: ClientConnection, subprotocol: str | None) -> None:
@@ -392,65 +394,87 @@ class ZmqWsBridge:
         headers = {"Authorization": f"token {self._token}"}
         subprotocols = [Subprotocol(WS_V1_SUBPROTOCOL)]
 
-        while not self._stop_event.is_set():
-            reason = "connection closed by remote"
-            connected_at: float | None = None
-            try:
-                async with ws_connect(
-                    self.ws_url,
-                    additional_headers=headers,
-                    subprotocols=subprotocols,
-                    ping_interval=self.ping_interval,
-                    ping_timeout=self.ping_timeout,
-                    max_size=None,
-                ) as ws:
-                    if ws.subprotocol != WS_V1_SUBPROTOCOL:
-                        self._fail("remote Jupyter Server must support WebSocket v1")
+        try:
+            while not self._stop_event.is_set():
+                reason = "connection closed by remote"
+                connected_at: float | None = None
+                try:
+                    async with ws_connect(
+                        self.ws_url,
+                        additional_headers=headers,
+                        subprotocols=subprotocols,
+                        ping_interval=self.ping_interval,
+                        ping_timeout=self.ping_timeout,
+                        max_size=None,
+                    ) as ws:
+                        if ws.subprotocol != WS_V1_SUBPROTOCOL:
+                            self._fail("remote Jupyter Server must support WebSocket v1")
+                            return
+                        connected_at = loop.time()
+                        self._active_ws = ws
+                        self.negotiated_subprotocol = ws.subprotocol
+                        self.connect_count += 1
+                        self._connected_event.set()
+                        logger.info(
+                            "Connected RSIBox WebSocket bridge (%s, subprotocol=%s)",
+                            self._redact(self.ws_url),
+                            self.negotiated_subprotocol,
+                        )
+                        try:
+                            await self._serve_connection(ws)
+                        finally:
+                            self._active_ws = None
+                            self._connected_event.clear()
+                except InvalidStatus as exc:
+                    status = exc.response.status_code
+                    if status in _FATAL_HANDSHAKE_STATUSES:
+                        self._fail(
+                            f"remote Jupyter server rejected the kernel WebSocket with HTTP "
+                            f"{status} ({self._redact(self.ws_url)})"
+                        )
                         return
-                    connected_at = loop.time()
-                    self._active_ws = ws
-                    self.negotiated_subprotocol = ws.subprotocol
-                    self.connect_count += 1
-                    self._connected_event.set()
-                    logger.info(
-                        "Connected RSIBox WebSocket bridge (%s, subprotocol=%s)",
-                        self._redact(self.ws_url),
-                        self.negotiated_subprotocol,
-                    )
-                    try:
-                        await self._serve_connection(ws)
-                    finally:
-                        self._active_ws = None
-                        self._connected_event.clear()
-            except InvalidStatus as exc:
-                status = exc.response.status_code
-                if status in _FATAL_HANDSHAKE_STATUSES:
-                    self._fail(
-                        f"remote Jupyter server rejected the kernel WebSocket with HTTP "
-                        f"{status} ({self._redact(self.ws_url)})"
-                    )
-                    return
-                reason = self._redact(str(exc))
-            except (OSError, TimeoutError, WebSocketException, WireProtocolError, zmq.ZMQError) as exc:
-                reason = self._redact(str(exc) or type(exc).__name__)
-            except Exception as exc:
-                reason = self._redact(str(exc) or type(exc).__name__)
+                    reason = self._redact(str(exc))
+                except (
+                    OSError,
+                    TimeoutError,
+                    WebSocketException,
+                    WireProtocolError,
+                    zmq.ZMQError,
+                ) as exc:
+                    reason = self._redact(str(exc) or type(exc).__name__)
+                except Exception as exc:
+                    reason = self._redact(str(exc) or type(exc).__name__)
 
-            self._active_ws = None
-            self._connected_event.clear()
-            if self._stop_event.is_set():
-                break
-            # A connection that stayed up for a while resets the backoff; one that drops
-            # right after the handshake (or a clean remote close) must still back off,
-            # otherwise the loop reconnects in a tight, CPU-burning cycle.
-            if connected_at is not None and loop.time() - connected_at >= self.reconnect_max_delay:
-                delay = self.reconnect_base_delay
-            logger.warning(
-                "RSIBox WebSocket disconnected (%s); reconnecting in %.2fs", reason, delay
-            )
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-            delay = min(delay * 2.0, self.reconnect_max_delay)
+                self._active_ws = None
+                self._connected_event.clear()
+                if self._stop_event.is_set():
+                    break
+                # A connection that stayed up for a while resets the backoff; one that drops
+                # right after the handshake (or a clean remote close) must still back off,
+                # otherwise the loop reconnects in a tight, CPU-burning cycle.
+                if (
+                    connected_at is not None
+                    and loop.time() - connected_at >= self.reconnect_max_delay
+                ):
+                    delay = self.reconnect_base_delay
+                logger.warning(
+                    "RSIBox WebSocket disconnected (%s); reconnecting in %.2fs", reason, delay
+                )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                delay = min(delay * 2.0, self.reconnect_max_delay)
+        finally:
+            if self.fatal_error is not None and not self._stop_lock.locked():
+                current = asyncio.current_task()
+                siblings = [task for task in self._tasks if task is not current]
+                for task in siblings:
+                    if not task.done():
+                        task.cancel()
+                if siblings:
+                    await asyncio.gather(*siblings, return_exceptions=True)
+                self._tasks.clear()
+                self._close_sockets()
+                self._stopped_event.set()
 
     def _fail(self, message: str) -> None:
         """Permanently stop bridging; ``poll()`` will report the kernel as dead."""
@@ -459,3 +483,7 @@ class ZmqWsBridge:
         self._running = False
         self._connected_event.clear()
         self._stop_event.set()
+        current = asyncio.current_task()
+        for task in self._tasks:
+            if task is not current and not task.done():
+                task.cancel()

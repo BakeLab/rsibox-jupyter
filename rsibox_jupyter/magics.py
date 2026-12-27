@@ -6,7 +6,7 @@ import argparse
 import os
 import shlex
 from collections.abc import Callable
-from typing import Any, ParamSpec, TypeVar, cast
+from typing import Any, NoReturn, ParamSpec, TypeVar, cast
 
 from IPython.core.magic import Magics, line_magic, magics_class
 
@@ -36,6 +36,19 @@ def _resolve_box_id(explicit: str | None) -> str:
     return candidate
 
 
+class _MagicArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that raises ``ValueError`` instead of terminating IPython."""
+
+    def error(self, message: str) -> NoReturn:
+        raise ValueError(f"{self.prog}: {message}")
+
+    def exit(self, status: int = 0, message: str | None = None) -> NoReturn:
+        detail = (message or "").strip()
+        if status == 0:
+            raise ValueError(detail or self.format_help().strip())
+        raise ValueError(f"{self.prog}: {detail or f'argument parsing failed (status {status})'}")
+
+
 @magics_class
 class RSIBoxMagics(Magics):
     """Line magics for uploading, downloading, and inspecting GPU status on RSIBox sandboxes."""
@@ -47,7 +60,7 @@ class RSIBoxMagics(Magics):
     @_line_magic
     def rsibox_push(self, line: str) -> str:
         """Upload a local file to an RSIBox sandbox: ``%rsibox_push LOCAL REMOTE [--box ID]``."""
-        parser = argparse.ArgumentParser(prog="%rsibox_push", exit_on_error=False)
+        parser = _MagicArgumentParser(prog="%rsibox_push")
         parser.add_argument("source", help="Local source file path")
         parser.add_argument("destination", help="Remote destination path inside sandbox")
         parser.add_argument("--box", default=None, help="Target RSIBox sandbox ID")
@@ -61,7 +74,7 @@ class RSIBoxMagics(Magics):
     @_line_magic
     def rsibox_pull(self, line: str) -> str:
         """Download a file from an RSIBox sandbox: ``%rsibox_pull REMOTE [LOCAL] [--box ID]``."""
-        parser = argparse.ArgumentParser(prog="%rsibox_pull", exit_on_error=False)
+        parser = _MagicArgumentParser(prog="%rsibox_pull")
         parser.add_argument("source", help="Remote source file path inside sandbox")
         parser.add_argument("destination", nargs="?", default=None, help="Local destination path")
         parser.add_argument("--box", default=None, help="Target RSIBox sandbox ID")
@@ -74,7 +87,7 @@ class RSIBoxMagics(Magics):
     @_line_magic
     def rsibox_gpu(self, line: str = "") -> dict[str, Any]:
         """Inspect sandbox details and GPU status: ``%rsibox_gpu [--box ID]``."""
-        parser = argparse.ArgumentParser(prog="%rsibox_gpu", exit_on_error=False)
+        parser = _MagicArgumentParser(prog="%rsibox_gpu")
         parser.add_argument("--box", default=None, help="Target RSIBox sandbox ID")
         args = parser.parse_args(shlex.split(line))
 

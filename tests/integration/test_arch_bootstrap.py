@@ -42,7 +42,7 @@ class ArchBootstrapTests(unittest.TestCase):
             pid = int(self.pid_file.read_text())
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
-        for suffix in ("pid", "token", "lock", "log"):
+        for suffix in ("pid", "token", "meta", "lock", "log"):
             (self.state / f"port-{self.port}.{suffix}").unlink(missing_ok=True)
         self.temp.cleanup()
 
@@ -56,9 +56,18 @@ class ArchBootstrapTests(unittest.TestCase):
             body = response.read()
         return json.loads(body) if body else None
 
-    def bootstrap(self, mode: str) -> subprocess.CompletedProcess[str]:
+    def bootstrap(
+        self,
+        mode: str,
+        *,
+        workspace: Path | None = None,
+        explicit_python: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = ["/bin/sh", str(BOOTSTRAP), str(self.port), str(workspace or self.workspace), mode]
+        if explicit_python is not None:
+            cmd.append(explicit_python)
         return subprocess.run(  # noqa: S603 -- repository script and test-owned arguments
-            ["/bin/sh", str(BOOTSTRAP), str(self.port), str(self.workspace), mode],
+            cmd,
             capture_output=True, text=True, timeout=600, check=False,
         )
 
@@ -127,6 +136,13 @@ finally:
         self.assertEqual(self.execute("print(marker + 1)"), "42")
         executable = self.execute("import sys; print(sys.executable)")
         self.assertEqual(Path(executable).resolve(), Path("/usr/bin/python").resolve())
+
+        # Re-attach with mismatched workspace or explicit Python must fail fast without disturbing kernel.
+        bad_ws = self.bootstrap("no-install", workspace=self.workspace / "other")
+        self.assertNotEqual(bad_ws.returncode, 0)
+        bad_py = self.bootstrap("no-install", explicit_python="/usr/bin/false")
+        self.assertNotEqual(bad_py.returncode, 0)
+        self.assertEqual(self.execute("print(marker + 2)"), "43")
         print("Arch bootstrap: package install, root start, system kernel, and live-kernel reuse passed.")
 
 

@@ -13,7 +13,7 @@
   "bugs": {
     "url": "https://github.com/BakeLab/rsibox-jupyter/issues"
   },
-  "license": "Apache-2.0",
+  "license": "Apache-2.0 AND MIT",
   "author": {
     "name": "BakeLab"
   },

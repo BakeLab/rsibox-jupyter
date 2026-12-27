@@ -105,110 +105,115 @@ async def run_launcher(
     connection_info: dict[str, Any] = dict(raw)
     connection_info["key"] = key.encode("utf-8") if isinstance(key, str) else bytes(key)
 
+    owns_cli = cli is None
     rsibox = cli or RSIBoxCLI(project=os.environ.get("RSIBOX_PROJECT") or None)
-    if box_id:
-        conn = await rsibox.astart_jupyter(box_id, python_path=python_path or None)
-    else:
-        conn = await rsibox.astart_jupyter(
-            accelerator=accelerator or None,
-            region=region or None,
-            network=network or None,
-            python_path=python_path or None,
-        )
-
-    remote_kernel_id: str | None = None
-    bridge: ZmqWsBridge | None = None
-    stop_event = asyncio.Event()
-    exit_code = 0
-
-    async with httpx.AsyncClient(timeout=30.0) as http:
-        try:
-            resp = await http.post(
-                f"{conn.url.rstrip('/')}/api/kernels",
-                headers=conn.auth_headers(),
-                json={"name": kernel_name},
+    try:
+        if box_id:
+            conn = await rsibox.astart_jupyter(box_id, python_path=python_path or None)
+        else:
+            conn = await rsibox.astart_jupyter(
+                accelerator=accelerator or None,
+                region=region or None,
+                network=network or None,
+                python_path=python_path or None,
             )
-            if resp.status_code >= 400:
-                raise RuntimeError(
-                    redact_secrets(
-                        f"Failed to start remote kernel on {conn.box_id} "
-                        f"(HTTP {resp.status_code}): {resp.text}",
-                        (conn.token,),
+
+        remote_kernel_id: str | None = None
+        bridge: ZmqWsBridge | None = None
+        stop_event = asyncio.Event()
+        exit_code = 0
+
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            try:
+                resp = await http.post(
+                    f"{conn.url.rstrip('/')}/api/kernels",
+                    headers=conn.auth_headers(),
+                    json={"name": kernel_name},
+                )
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        redact_secrets(
+                            f"Failed to start remote kernel on {conn.box_id} "
+                            f"(HTTP {resp.status_code}): {resp.text}",
+                            (conn.token,),
+                        )
                     )
+                remote_kernel_id = kernel_id_from_response(resp)
+                if not remote_kernel_id:
+                    raise RuntimeError(
+                        f"Remote Jupyter server returned no kernel ID for box {conn.box_id}"
+                    )
+
+                bridge = ZmqWsBridge(
+                    connection_info=connection_info,
+                    ws_url=kernel_api_url(conn.ws_url, remote_kernel_id, "/channels"),
+                    token=conn.token,
+                    kernel_id=remote_kernel_id,
                 )
-            remote_kernel_id = kernel_id_from_response(resp)
-            if not remote_kernel_id:
-                raise RuntimeError(
-                    f"Remote Jupyter server returned no kernel ID for box {conn.box_id}"
-                )
+                await bridge.start()
+                async with asyncio.timeout(connect_timeout):
+                    await bridge.wait_connected()
 
-            bridge = ZmqWsBridge(
-                connection_info=connection_info,
-                ws_url=kernel_api_url(conn.ws_url, remote_kernel_id, "/channels"),
-                token=conn.token,
-                kernel_id=remote_kernel_id,
-            )
-            await bridge.start()
-            async with asyncio.timeout(connect_timeout):
-                await bridge.wait_connected()
+                loop = asyncio.get_running_loop()
+                background_tasks: set[asyncio.Task[None]] = set()
+                interrupt_url = kernel_api_url(conn.url, remote_kernel_id, "/interrupt")
 
-            loop = asyncio.get_running_loop()
-            background_tasks: set[asyncio.Task[None]] = set()
-            interrupt_url = kernel_api_url(conn.url, remote_kernel_id, "/interrupt")
+                def _handle_sigint() -> None:
+                    async def _interrupt() -> None:
+                        with contextlib.suppress(httpx.HTTPError):
+                            await http.post(interrupt_url, headers=conn.auth_headers())
 
-            def _handle_sigint() -> None:
-                async def _interrupt() -> None:
+                    task = loop.create_task(_interrupt())
+                    background_tasks.add(task)
+                    task.add_done_callback(background_tasks.discard)
+
+                installed: list[signal.Signals] = []
+                for sig, handler in (
+                    (signal.SIGINT, _handle_sigint),
+                    (signal.SIGTERM, stop_event.set),
+                ):
+                    with contextlib.suppress(NotImplementedError):
+                        loop.add_signal_handler(sig, handler)
+                        installed.append(sig)
+
+                stop_waiter = asyncio.ensure_future(stop_event.wait())
+                bridge_waiter = asyncio.ensure_future(bridge.wait_finished())
+                try:
+                    await asyncio.wait(
+                        {stop_waiter, bridge_waiter}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    stop_waiter.cancel()
+                    bridge_waiter.cancel()
+                    for sig in installed:
+                        loop.remove_signal_handler(sig)
+                    pending = [stop_waiter, bridge_waiter, *background_tasks]
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if bridge.fatal_error is not None:
+                    exit_code = 1
+            finally:
+                # Runs on success, failure (e.g. connect timeout) and cancellation alike so a
+                # failed launch never leaks local ZMQ sockets or a remote GPU kernel.
+                if bridge is not None:
+                    await bridge.stop()
+                if remote_kernel_id:
                     with contextlib.suppress(httpx.HTTPError):
-                        await http.post(interrupt_url, headers=conn.auth_headers())
+                        await http.delete(
+                            kernel_api_url(conn.url, remote_kernel_id),
+                            headers=conn.auth_headers(),
+                        )
+                try:
+                    if auto_stop:
+                        await rsibox.astop_box(conn.box_id)
+                finally:
+                    await conn.aclose()
 
-                task = loop.create_task(_interrupt())
-                background_tasks.add(task)
-                task.add_done_callback(background_tasks.discard)
-
-            installed: list[signal.Signals] = []
-            for sig, handler in (
-                (signal.SIGINT, _handle_sigint),
-                (signal.SIGTERM, stop_event.set),
-            ):
-                with contextlib.suppress(NotImplementedError):
-                    loop.add_signal_handler(sig, handler)
-                    installed.append(sig)
-
-            stop_waiter = asyncio.ensure_future(stop_event.wait())
-            bridge_waiter = asyncio.ensure_future(bridge.wait_finished())
-            try:
-                await asyncio.wait(
-                    {stop_waiter, bridge_waiter}, return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                stop_waiter.cancel()
-                bridge_waiter.cancel()
-                for sig in installed:
-                    loop.remove_signal_handler(sig)
-                pending = [stop_waiter, bridge_waiter, *background_tasks]
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-            if bridge.fatal_error is not None:
-                exit_code = 1
-        finally:
-            # Runs on success, failure (e.g. connect timeout) and cancellation alike so a
-            # failed launch never leaks local ZMQ sockets or a remote GPU kernel.
-            if bridge is not None:
-                await bridge.stop()
-            if remote_kernel_id:
-                with contextlib.suppress(httpx.HTTPError):
-                    await http.delete(
-                        kernel_api_url(conn.url, remote_kernel_id),
-                        headers=conn.auth_headers(),
-                    )
-            try:
-                if auto_stop:
-                    await rsibox.astop_box(conn.box_id)
-            finally:
-                await conn.aclose()
-
-    return exit_code
+        return exit_code
+    finally:
+        if owns_cli:
+            await rsibox.aclose()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

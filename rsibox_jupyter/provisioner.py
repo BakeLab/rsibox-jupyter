@@ -69,6 +69,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
     def __init__(self, *, cli: RSIBoxCLI | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._cli = cli
+        self._owns_cli = cli is None
         self._conn: JupyterConnectionInfo | None = None
         self._active_remote_kernel_id: str | None = None
         self._created_remote_kernel = False
@@ -159,11 +160,17 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         try:
             return await self._pre_launch(**kwargs)
         except BaseException:
-            if self._conn is not None and self._created_remote_kernel and self._active_remote_kernel_id:
-                await self._delete_remote_kernel(self._conn, self._active_remote_kernel_id)
-            self._active_remote_kernel_id = None
-            self._created_remote_kernel = False
-            await self.cleanup()
+            try:
+                if (
+                    self._conn is not None
+                    and self._created_remote_kernel
+                    and self._active_remote_kernel_id
+                ):
+                    await self._delete_remote_kernel(self._conn, self._active_remote_kernel_id)
+            finally:
+                self._active_remote_kernel_id = None
+                self._created_remote_kernel = False
+                await self.cleanup()
             raise
 
     async def _pre_launch(self, **kwargs: Any) -> dict[str, Any]:
@@ -208,16 +215,27 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         ) = await self._ensure_remote_kernel(conn)
         self._exit_code = None
 
-        shell_p, iopub_p, stdin_p, control_p, hb_p = allocate_loopback_ports(5, "127.0.0.1")
+        port_keys = ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")
         km = self.parent
+        if km is not None:
+            ports = {port_key: int(getattr(km, port_key, 0) or 0) for port_key in port_keys}
+        else:
+            ports = {
+                port_key: int(self.connection_info.get(port_key, 0) or 0)
+                for port_key in port_keys
+            }
+
+        missing_ports = [port_key for port_key in port_keys if ports[port_key] == 0]
+        if missing_ports:
+            allocated = allocate_loopback_ports(len(missing_ports), "127.0.0.1")
+            for port_key, port in zip(missing_ports, allocated, strict=True):
+                ports[port_key] = port
+
         if km is not None:
             km.ip = "127.0.0.1"
             km.transport = "tcp"
-            km.shell_port = shell_p
-            km.iopub_port = iopub_p
-            km.stdin_port = stdin_p
-            km.control_port = control_p
-            km.hb_port = hb_p
+            for port_key, port in ports.items():
+                setattr(km, port_key, port)
             if "env" in kwargs:
                 jupyter_session = kwargs["env"].get("JPY_SESSION_NAME", "")
                 km.write_connection_file(jupyter_session=jupyter_session)
@@ -225,21 +243,17 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
                 km.write_connection_file()
             self.connection_info = cast("KernelConnectionInfo", dict(km.get_connection_info()))
         else:
-            key = self.connection_info.get("key") or secrets.token_hex(32).encode("ascii")
+            hmac_key = self.connection_info.get("key") or secrets.token_hex(32).encode("ascii")
             self.connection_info = cast(
                 "KernelConnectionInfo",
                 {
                     "ip": "127.0.0.1",
                     "transport": "tcp",
-                    "shell_port": shell_p,
-                    "iopub_port": iopub_p,
-                    "stdin_port": stdin_p,
-                    "control_port": control_p,
-                    "hb_port": hb_p,
+                    **ports,
                     "signature_scheme": str(
                         self.connection_info.get("signature_scheme", "hmac-sha256")
                     ),
-                    "key": key,
+                    "key": hmac_key,
                 },
             )
 
@@ -274,14 +288,17 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             async with asyncio.timeout(self.connect_timeout):
                 await bridge.wait_connected()
         except BaseException:
-            await bridge.stop()
-            # Don't leak a remote kernel (and its GPU memory) that nothing will ever
-            # connect to; a pre-existing kernel we merely re-attached to is left alone.
-            if self._created_remote_kernel:
-                await self._delete_remote_kernel(self._conn, self._active_remote_kernel_id)
-            self._active_remote_kernel_id = None
-            self._created_remote_kernel = False
-            await self.cleanup()
+            try:
+                await bridge.stop()
+                # Don't leak a remote kernel (and its GPU memory) that nothing will ever
+                # connect to; a pre-existing kernel we merely re-attached to is left alone.
+                if self._created_remote_kernel:
+                    await self._delete_remote_kernel(self._conn, self._active_remote_kernel_id)
+            finally:
+                await bridge.stop()
+                self._active_remote_kernel_id = None
+                self._created_remote_kernel = False
+                await self.cleanup()
             raise
 
         self._bridge = bridge
@@ -301,7 +318,9 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         if self._bridge is not None:
             await self._bridge.wait_stopped()
         if self._exit_code is None:
-            self._exit_code = 0
+            self._exit_code = (
+                1 if self._bridge is not None and self._bridge.fatal_error is not None else 0
+            )
         return self._exit_code
 
     async def send_signal(self, signum: int) -> None:
@@ -348,6 +367,7 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         self._active_remote_kernel_id = None
         self._created_remote_kernel = False
 
+        stopped_box = False
         try:
             if conn is not None and kernel_id is not None:
                 await self._delete_remote_kernel(conn, kernel_id)
@@ -355,8 +375,9 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             # Non-destructive to sandbox by default; only stop sandbox if explicitly opted in.
             if conn is not None and not restart and self._effective_auto_stop():
                 await self._get_cli().astop_box(conn.box_id)
+                stopped_box = True
         finally:
-            await self._close_connection()
+            await self._close_connection(preserve_box_id=not stopped_box)
 
     async def terminate(self, restart: bool = False) -> None:
         await self._shutdown_remote(restart=restart)
@@ -372,12 +393,16 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             await self._http.aclose()
             self._http = None
         await self._close_connection()
-        self._exit_code = 0
+        if not restart and self._owns_cli and self._cli is not None:
+            cli, self._cli = self._cli, None
+            await cli.aclose()
+        if self._exit_code is None:
+            self._exit_code = 0
 
-    async def _close_connection(self) -> None:
+    async def _close_connection(self, *, preserve_box_id: bool = True) -> None:
         conn, self._conn = self._conn, None
         if conn is not None:
-            self.box_id = conn.box_id
+            self.box_id = conn.box_id if preserve_box_id else ""
             await conn.aclose()
 
     async def get_provisioner_info(self) -> dict[str, Any]:
@@ -388,6 +413,10 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         info["python_path"] = (
             self._conn.python_path if self._conn is not None else (self.python_path or None)
         )
+        info["port"] = self._conn.port if self._conn is not None else self.port
+        info["workspace"] = self._conn.workspace if self._conn is not None else self.workspace
+        info["project"] = self.project or (self._cli.project if self._cli is not None else None)
+        info["base_url"] = self.base_url or (self._cli.base_url if self._cli is not None else None)
         return info
 
     async def load_provisioner_info(self, provisioner_info: dict[str, Any]) -> None:
@@ -400,6 +429,15 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             self.region = str(provisioner_info["region"])
         if provisioner_info.get("python_path"):
             self.python_path = str(provisioner_info["python_path"])
+        raw_port = provisioner_info.get("port")
+        if raw_port is not None and not isinstance(raw_port, bool):
+            self.port = int(raw_port)
+        if provisioner_info.get("workspace"):
+            self.workspace = str(provisioner_info["workspace"])
+        if provisioner_info.get("project"):
+            self.project = str(provisioner_info["project"])
+        if provisioner_info.get("base_url"):
+            self.base_url = str(provisioner_info["base_url"])
 
 
 def kernel_id_from_response(resp: httpx.Response) -> str:
