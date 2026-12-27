@@ -14,7 +14,14 @@ from jupyter_client.kernelspec import KernelSpecManager
 from jupyter_server.base.handlers import APIHandler
 from jupyter_server.utils import url_path_join
 
-from rsibox_jupyter.cli import JupyterConnectionInfo, RSIBoxCLI, RSIBoxCLIError, redact_secrets
+from rsibox_jupyter.cli import (
+    JupyterConnectionInfo,
+    RSIBoxCLI,
+    RSIBoxCLIError,
+    redact_secrets,
+    validate_jupyter_network,
+    validate_jupyter_python_path,
+)
 
 
 class _RSIBoxBaseHandler(APIHandler):
@@ -109,6 +116,8 @@ class ConnectHandler(_RSIBoxBaseHandler):
             "port": conn.port,
             "workspace": conn.workspace,
         }
+        if conn.python_path:
+            config["python_path"] = conn.python_path
         cli = self.get_cli()
         if cli.project:
             config["project"] = cli.project
@@ -134,11 +143,22 @@ class ConnectHandler(_RSIBoxBaseHandler):
         try:
             if "allow_cidrs" in payload:
                 raise ValueError("allow_cidrs is no longer supported; Jupyter uses authenticated private port connections")
+            raw_python = payload.get("python_path")
+            if raw_python is not None and not isinstance(raw_python, str):
+                raise TypeError("python_path must be a string")
+            python_path = validate_jupyter_python_path(raw_python)
+
+            raw_network = payload.get("network")
+            if raw_network is not None and not isinstance(raw_network, str):
+                raise TypeError("network must be a string")
+            network = validate_jupyter_network(raw_network) if raw_network is not None else None
+
             if box_id:
                 conn = await self.get_cli().astart_jupyter(
                     box_id,
                     port=int(payload["port"]) if payload.get("port") is not None else None,
                     workspace=str(payload["workspace"]) if payload.get("workspace") else None,
+                    python_path=python_path,
                     no_install=bool(payload.get("no_install", False)),
                 )
             else:
@@ -150,8 +170,10 @@ class ConnectHandler(_RSIBoxBaseHandler):
                     life=str(payload["life"]) if payload.get("life") else None,
                     name=str(payload["name"]) if payload.get("name") else None,
                     region=str(payload["region"]) if payload.get("region") else None,
+                    network=network,
                     port=int(payload["port"]) if payload.get("port") is not None else None,
                     workspace=str(payload["workspace"]) if payload.get("workspace") else None,
+                    python_path=python_path,
                     no_install=bool(payload.get("no_install", False)),
                 )
         except (ValueError, TypeError) as exc:

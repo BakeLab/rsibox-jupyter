@@ -50,7 +50,9 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
     life = Unicode("", allow_none=True).tag(config=True)
     box_name = Unicode("", allow_none=True).tag(config=True)
     region = Unicode("", allow_none=True).tag(config=True)
+    network = Unicode("", allow_none=True).tag(config=True)
     workspace = Unicode("/root/workspace").tag(config=True)
+    python_path = Unicode("", allow_none=True).tag(config=True)
     port = Int(8888).tag(config=True)
     no_install = Bool(False).tag(config=True)
     remote_kernel_name = Unicode("python3").tag(config=True)
@@ -172,12 +174,15 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             self.accelerator or os.environ.get("RSIBOX_JUPYTER_ACCELERATOR") or ""
         ).strip()
         region = (self.region or os.environ.get("RSIBOX_JUPYTER_REGION") or "").strip()
+        network = (self.network or os.environ.get("RSIBOX_JUPYTER_NETWORK") or "").strip()
+        python_path = (self.python_path or os.environ.get("RSIBOX_JUPYTER_PYTHON") or "").strip()
 
         if target_box_id:
             conn = await cli.astart_jupyter(
                 target_box_id,
                 port=self.port,
                 workspace=self.workspace or None,
+                python_path=python_path or None,
                 no_install=self.no_install,
             )
         else:
@@ -189,8 +194,10 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
                 life=self.life or None,
                 name=self.box_name or None,
                 region=region or None,
+                network=network or None,
                 port=self.port,
                 workspace=self.workspace or None,
+                python_path=python_path or None,
                 no_install=self.no_install,
             )
 
@@ -378,6 +385,9 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
         info["box_id"] = self._conn.box_id if self._conn is not None else self.box_id
         info["remote_kernel_id"] = self._active_remote_kernel_id
         info["region"] = self._conn.region if self._conn is not None else self.region
+        info["python_path"] = (
+            self._conn.python_path if self._conn is not None else (self.python_path or None)
+        )
         return info
 
     async def load_provisioner_info(self, provisioner_info: dict[str, Any]) -> None:
@@ -388,6 +398,8 @@ class RSIBoxKernelProvisioner(KernelProvisionerBase):
             self.remote_kernel_id = str(provisioner_info["remote_kernel_id"])
         if provisioner_info.get("region"):
             self.region = str(provisioner_info["region"])
+        if provisioner_info.get("python_path"):
+            self.python_path = str(provisioner_info["python_path"])
 
 
 def kernel_id_from_response(resp: httpx.Response) -> str:

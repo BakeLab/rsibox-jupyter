@@ -108,6 +108,7 @@ class _FakeCLI(RSIBoxCLI):
         self, box_id: str | None = None, **kwargs: Any
     ) -> JupyterConnectionInfo:
         self.calls.append(("start_jupyter", (box_id, kwargs)))
+        raw_py = kwargs.get("python_path")
         return JupyterConnectionInfo(
             box_id=box_id or "sbx_new_1",
             url="https://abc.tunnel.test",
@@ -116,6 +117,7 @@ class _FakeCLI(RSIBoxCLI):
             port=8888,
             region="us-west-2",
             workspace="/root/workspace",
+            python_path=raw_py if isinstance(raw_py, str) else None,
             created=box_id is None,
         )
 
@@ -327,6 +329,43 @@ async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
         )
         assert res.code == 400
         assert not cli.calls
+
+        # Invalid python_path or network -> 400
+        for bad_body in (
+            {"python_path": "relative/python"},
+            {"python_path": 123},
+            {"network": "public"},
+            {"network": ["none"]},
+        ):
+            res = await client.fetch(
+                HTTPRequest(
+                    f"{base}/rsibox/connect",
+                    method="POST",
+                    body=json.dumps(bad_body),
+                    headers={"Content-Type": "application/json"},
+                ),
+                raise_error=False,
+            )
+            assert res.code == 400
+        assert not cli.calls
+
+        # Valid python_path + network=none persists python_path in box kernelspec
+        res = await client.fetch(
+            HTTPRequest(
+                f"{base}/rsibox/connect",
+                method="POST",
+                body=json.dumps({"network": "none", "python_path": "/opt/conda/bin/python"}),
+                headers={"Content-Type": "application/json"},
+            )
+        )
+        assert res.code == 200
+        ok_payload = json.loads(res.body.decode("utf-8"))
+        assert ok_payload["python_path"] == "/opt/conda/bin/python"
+        spec = kernel_spec_manager.get_kernel_spec(ok_payload["kernel_name"]).to_dict()
+        prov_cfg = spec["metadata"]["kernel_provisioner"]["config"]
+        assert prov_cfg["python_path"] == "/opt/conda/bin/python"
+        assert cli.calls[-1][1][1]["network"] == "none"
+        assert cli.calls[-1][1][1]["python_path"] == "/opt/conda/bin/python"
     finally:
         client.close()
         server.stop()
