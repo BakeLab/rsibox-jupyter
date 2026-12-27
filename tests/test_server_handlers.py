@@ -12,6 +12,7 @@ import tornado.netutil
 import tornado.web
 from jupyter_client.kernelspec import KernelSpecManager
 from jupyter_client.provisioning.factory import KernelProvisionerFactory
+from jupyter_server.auth.authorizer import AllowAllAuthorizer, Authorizer
 from jupyter_server.auth.identity import IdentityProvider, User
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
@@ -30,15 +31,11 @@ from rsibox_jupyter.server_handlers import setup_handlers
 
 @pytest.fixture
 def kernel_spec_manager(tmp_path: Path) -> KernelSpecManager:
-    manager = KernelSpecManager(
-        kernel_dirs=[str(tmp_path)], user_kernel_dir=str(tmp_path),
+    return KernelSpecManager(
+        kernel_dirs=[str(tmp_path)],
+        user_kernel_dir=str(tmp_path),
         ensure_native_kernel=False,
     )
-    manager.install_kernel_spec(
-        str(Path(__file__).parents[1] / "kernelspecs" / "rsibox-cpu"),
-        kernel_name="rsibox-cpu", user=True,
-    )
-    return manager
 
 
 class _StubIdentityProvider(IdentityProvider):
@@ -48,6 +45,18 @@ class _StubIdentityProvider(IdentityProvider):
 
     def get_user(self, handler: Any) -> User:
         return User(username="tester")
+
+
+class _DenyAuthorizer(Authorizer):
+    """Authorizer that records requested `(action, resource)` pairs and denies access."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.checked: list[tuple[str, str]] = []
+
+    def is_authorized(self, handler: Any, user: Any, action: str, resource: str) -> bool:
+        self.checked.append((action, resource))
+        return False
 
 
 class _FakeCLI(RSIBoxCLI):
@@ -121,16 +130,6 @@ class _FakeCLI(RSIBoxCLI):
             created=box_id is None,
         )
 
-    async def aupload(
-        self, box_id: str, source: str, destination: str, *, mode: str | None = None
-    ) -> str:
-        self.calls.append(("upload", (box_id, source, destination, mode)))
-        return "uploaded 1 file"
-
-    async def adownload(self, box_id: str, source: str, destination: str | None = None) -> str:
-        self.calls.append(("download", (box_id, source, destination)))
-        return "downloaded 1 file"
-
 
 @pytest.mark.asyncio
 async def test_server_handlers_end_to_end(
@@ -142,6 +141,7 @@ async def test_server_handlers_end_to_end(
         xsrf_cookies=False,
         disable_check_xsrf=True,
         identity_provider=_StubIdentityProvider(),
+        authorizer=AllowAllAuthorizer(),
         allow_remote_access=True,
         kernel_spec_manager=kernel_spec_manager,
     )
@@ -213,7 +213,10 @@ async def test_server_handlers_end_to_end(
 
         for payload in (conn_payload, attached_payload):
             spec = kernel_spec_manager.get_kernel_spec(payload["kernel_name"])
-            assert cli.secret not in json.dumps(spec.to_dict())
+            spec_dict = spec.to_dict()
+            assert cli.secret not in json.dumps(spec_dict)
+            assert "--box-id" in spec_dict["argv"]
+            assert payload["box_id"] in spec_dict["argv"]
             provisioner = KernelProvisionerFactory.instance().create_provisioner_instance(
                 "local-kernel", spec, None,
             )
@@ -227,47 +230,18 @@ async def test_server_handlers_end_to_end(
         starts = [call for call in cli.calls if call[0] == "start_jupyter"]
         assert sum(call[1][0] is None for call in starts) == 1
 
-        # POST /rsibox/upload
-        res = await client.fetch(
-            HTTPRequest(
-                f"{base}/rsibox/upload",
-                method="POST",
-                body=json.dumps(
-                    {
-                        "box_id": "sbx_gpu_1",
-                        "source": "./a.py",
-                        "destination": "/root/workspace/a.py",
-                    }
+        # Deleted file-transfer endpoints MUST return 404.
+        for deleted_path in ("/rsibox/upload", "/rsibox/download"):
+            res = await client.fetch(
+                HTTPRequest(
+                    f"{base}{deleted_path}",
+                    method="POST",
+                    body=json.dumps({"box_id": "sbx_gpu_1", "source": "/etc/passwd"}),
+                    headers={"Content-Type": "application/json"},
                 ),
-                headers={"Content-Type": "application/json"},
+                raise_error=False,
             )
-        )
-        assert res.code == 200
-        assert json.loads(res.body.decode("utf-8"))["ok"] is True
-
-        # POST /rsibox/download
-        res = await client.fetch(
-            HTTPRequest(
-                f"{base}/rsibox/download",
-                method="POST",
-                body=json.dumps({"box_id": "sbx_gpu_1", "source": "/root/workspace/b.pt"}),
-                headers={"Content-Type": "application/json"},
-            )
-        )
-        assert res.code == 200
-        assert json.loads(res.body.decode("utf-8"))["ok"] is True
-
-        # Validation error -> 400
-        res = await client.fetch(
-            HTTPRequest(
-                f"{base}/rsibox/upload",
-                method="POST",
-                body=json.dumps({"box_id": "sbx_gpu_1"}),
-                headers={"Content-Type": "application/json"},
-            ),
-            raise_error=False,
-        )
-        assert res.code == 400
+            assert res.code == 404
 
         # CLI failure -> 502 with token redacted
         cli.fail = True
@@ -282,7 +256,7 @@ async def test_server_handlers_end_to_end(
 
 
 @pytest.mark.asyncio
-async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
+async def test_server_handlers_validation_and_strict_json(
     kernel_spec_manager: KernelSpecManager,
 ) -> None:
     cli = _FakeCLI()
@@ -291,6 +265,7 @@ async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
         xsrf_cookies=False,
         disable_check_xsrf=True,
         identity_provider=_StubIdentityProvider(),
+        authorizer=AllowAllAuthorizer(),
         allow_remote_access=True,
         kernel_spec_manager=kernel_spec_manager,
     )
@@ -305,33 +280,35 @@ async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
     try:
         base = f"http://127.0.0.1:{port}"
 
-        # Non-list allow_cidrs -> 400
+        # Invalid limit query parameters -> 400
+        for bad_limit in ("0", "-3", "abc"):
+            res = await client.fetch(
+                f"{base}/rsibox/boxes?limit={bad_limit}", raise_error=False
+            )
+            assert res.code == 400
+
+        # Invalid UTF-8 request body -> 400
         res = await client.fetch(
             HTTPRequest(
                 f"{base}/rsibox/connect",
                 method="POST",
-                body=json.dumps({"allow_cidrs": "0.0.0.0/0"}),
+                body=b"\xff\xfe",
                 headers={"Content-Type": "application/json"},
             ),
             raise_error=False,
         )
         assert res.code == 400
 
-        # Removed security settings must be rejected, never silently ignored.
-        res = await client.fetch(
-            HTTPRequest(
-                f"{base}/rsibox/connect",
-                method="POST",
-                body=json.dumps({"accelerator": "class=cuda:1", "allow_cidrs": ["10.0.0.0/8"]}),
-                headers={"Content-Type": "application/json"},
-            ),
-            raise_error=False,
-        )
-        assert res.code == 400
-        assert not cli.calls
-
-        # Invalid python_path or network -> 400
+        # Removed security settings and strict JSON type rejections -> 400
         for bad_body in (
+            {"allow_cidrs": "0.0.0.0/0"},
+            {"accelerator": "class=cuda:1", "allow_cidrs": ["10.0.0.0/8"]},
+            {"box_id": 123},
+            {"port": True},
+            {"cores": False},
+            {"no_install": "false"},
+            {"no_install": 1},
+            {"workspace": 42},
             {"python_path": "relative/python"},
             {"python_path": 123},
             {"network": "public"},
@@ -346,10 +323,24 @@ async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
                 ),
                 raise_error=False,
             )
-            assert res.code == 400
+            assert res.code == 400, f"expected 400 for {bad_body!r}, got {res.code}"
         assert not cli.calls
 
-        # Valid python_path + network=none persists python_path in box kernelspec
+        # JSON null box_id must NOT be coerced to "None"
+        res = await client.fetch(
+            HTTPRequest(
+                f"{base}/rsibox/connect",
+                method="POST",
+                body=json.dumps({"box_id": None, "no_install": None}),
+                headers={"Content-Type": "application/json"},
+            )
+        )
+        assert res.code == 200
+        assert cli.calls[-1][0] == "start_jupyter"
+        assert cli.calls[-1][1][0] is None
+        assert cli.calls[-1][1][1]["no_install"] is False
+
+        # Valid python_path + network=none persists python_path in box kernelspec & argv
         res = await client.fetch(
             HTTPRequest(
                 f"{base}/rsibox/connect",
@@ -364,8 +355,57 @@ async def test_server_handlers_validation_for_allow_cidrs_and_upload_mode(
         spec = kernel_spec_manager.get_kernel_spec(ok_payload["kernel_name"]).to_dict()
         prov_cfg = spec["metadata"]["kernel_provisioner"]["config"]
         assert prov_cfg["python_path"] == "/opt/conda/bin/python"
+        assert "--python" in spec["argv"]
+        assert "/opt/conda/bin/python" in spec["argv"]
         assert cli.calls[-1][1][1]["network"] == "none"
         assert cli.calls[-1][1][1]["python_path"] == "/opt/conda/bin/python"
+    finally:
+        client.close()
+        server.stop()
+
+
+@pytest.mark.asyncio
+async def test_server_handlers_enforce_authorizer(
+    kernel_spec_manager: KernelSpecManager,
+) -> None:
+    cli = _FakeCLI()
+    authorizer = _DenyAuthorizer()
+    web_app = tornado.web.Application(
+        base_url="/",
+        xsrf_cookies=False,
+        disable_check_xsrf=True,
+        identity_provider=_StubIdentityProvider(),
+        authorizer=authorizer,
+        allow_remote_access=True,
+        kernel_spec_manager=kernel_spec_manager,
+    )
+    setup_handlers(web_app, cli=cli)
+
+    sockets = tornado.netutil.bind_sockets(0, "127.0.0.1")
+    port = sockets[0].getsockname()[1]
+    server = tornado.httpserver.HTTPServer(web_app)
+    server.add_sockets(sockets)
+    client = AsyncHTTPClient()
+
+    try:
+        base = f"http://127.0.0.1:{port}"
+        res_boxes = await client.fetch(f"{base}/rsibox/boxes", raise_error=False)
+        res_offers = await client.fetch(f"{base}/rsibox/offers", raise_error=False)
+        res_connect = await client.fetch(
+            HTTPRequest(
+                f"{base}/rsibox/connect",
+                method="POST",
+                body=json.dumps({"box_id": "sbx_gpu_1"}),
+                headers={"Content-Type": "application/json"},
+            ),
+            raise_error=False,
+        )
+        assert res_boxes.code == 403
+        assert res_offers.code == 403
+        assert res_connect.code == 403
+        assert not cli.calls
+        assert len(authorizer.checked) == 3
+        assert all(resource == "kernels" for _, resource in authorizer.checked)
     finally:
         client.close()
         server.stop()

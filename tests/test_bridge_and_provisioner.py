@@ -16,6 +16,7 @@ import pytest
 import websockets
 import zmq
 import zmq.asyncio
+from jupyter_client.manager import KernelManager
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
@@ -453,6 +454,7 @@ async def test_provisioner_auto_stop_on_shutdown_flag() -> None:
         await provisioner.cleanup()
         assert rest_server.deleted == ["kern-autostop"]
         assert cli.stopped_boxes == ["sbx_autostop"]
+        assert provisioner.box_id == ""
     finally:
         await ws_server.stop()
         await rest_server.stop()
@@ -675,18 +677,215 @@ async def test_provisioner_reports_dead_kernel_when_remote_kernel_disappears() -
     )
     try:
         kwargs = await provisioner.pre_launch()
-        await provisioner.launch_kernel(kwargs.get("cmd", []))
-        for _ in range(100):
-            if await provisioner.poll() is not None:
-                break
-            await asyncio.sleep(0.02)
+        info = await provisioner.launch_kernel(kwargs.get("cmd", []))
+        assert provisioner.bridge is not None
+
+        # Wait must resolve with exit code 1 (no deadlock), close sockets, and stop HB.
+        exit_code = await asyncio.wait_for(provisioner.wait(), timeout=3.0)
+        assert exit_code == 1
         assert await provisioner.poll() == 1
+        assert provisioner.bridge._sockets == {}
+        assert provisioner.bridge._tasks == []
+
+        ctx = zmq.asyncio.Context()
+        hb_sock = ctx.socket(zmq.REQ)
+        hb_sock.setsockopt(zmq.LINGER, 0)
+        hb_sock.setsockopt(zmq.RCVTIMEO, 200)
+        try:
+            hb_sock.connect(f"tcp://{info['ip']}:{info['hb_port']}")
+            await hb_sock.send(b"ping-dead")
+            with pytest.raises(zmq.Again):
+                await hb_sock.recv()
+        finally:
+            hb_sock.close(linger=0)
+            ctx.term()
     finally:
         await provisioner.terminate()
         await provisioner.cleanup()
         await ws_server.stop()
         await rest_server.stop()
     assert rest_server.deleted == ["kern-gone"]
+
+
+@pytest.mark.asyncio
+async def test_provisioner_preserves_nonzero_ports_on_restart(tmp_path: Path) -> None:
+    token = "e" * 64
+    rest_server = MockJupyterRESTServer(token=token, kernel_id="kern-ports")
+    await rest_server.start()
+    conn = JupyterConnectionInfo(
+        box_id="sbx_ports",
+        url=rest_server.url,
+        ws_url="ws://127.0.0.1:1",
+        token=token,
+    )
+
+    try:
+        preset = allocate_loopback_ports(5, "127.0.0.1")
+        conn_file = tmp_path / "restart-kernel.json"
+        km = KernelManager(connection_file=str(conn_file))
+        km.shell_port = preset[0]
+        km.iopub_port = preset[1]
+        km.stdin_port = preset[2]
+        km.control_port = preset[3]
+        km.hb_port = preset[4]
+        provisioner = RSIBoxKernelProvisioner(cli=FakeCLI(conn), parent=km)
+        await provisioner.pre_launch()
+        assert (
+            provisioner.connection_info["shell_port"],
+            provisioner.connection_info["iopub_port"],
+            provisioner.connection_info["stdin_port"],
+            provisioner.connection_info["control_port"],
+            provisioner.connection_info["hb_port"],
+        ) == tuple(preset)
+        assert conn_file.is_file()
+        await provisioner.cleanup(restart=True)
+
+        # Standalone provisioner (parent=None) also preserves existing non-zero ports.
+        standalone = RSIBoxKernelProvisioner(cli=FakeCLI(conn))
+        standalone.connection_info.update(
+            {
+                "shell_port": preset[0],
+                "iopub_port": 0,
+                "stdin_port": preset[2],
+                "control_port": 0,
+                "hb_port": preset[4],
+            }
+        )
+        await standalone.pre_launch()
+        assert standalone.connection_info["shell_port"] == preset[0]
+        assert standalone.connection_info["stdin_port"] == preset[2]
+        assert standalone.connection_info["hb_port"] == preset[4]
+        assert int(standalone.connection_info["iopub_port"]) > 0
+        assert int(standalone.connection_info["control_port"]) > 0
+        await standalone.cleanup()
+    finally:
+        await rest_server.stop()
+
+
+@pytest.mark.asyncio
+async def test_provisioner_info_round_trips_and_cleanup_handles_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ClosableForward:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    fwd = _ClosableForward()
+    conn = JupyterConnectionInfo(
+        box_id="sbx_info",
+        url="http://127.0.0.1:49100",
+        ws_url="ws://127.0.0.1:49100",
+        token="a" * 64,
+        _forward=fwd,  # type: ignore[arg-type]
+        port=9999,
+        region="us-east-1",
+        workspace="/root/work",
+        python_path="/opt/venv/bin/python",
+    )
+    prov = RSIBoxKernelProvisioner(
+        cli=FakeCLI(conn),
+        project="proj-a",
+        base_url="https://api.rsibox.test",
+    )
+    prov._conn = conn
+    prov._active_remote_kernel_id = "kern-info"
+
+    saved = await prov.get_provisioner_info()
+    assert saved["port"] == 9999
+    assert saved["workspace"] == "/root/work"
+    assert saved["project"] == "proj-a"
+    assert saved["base_url"] == "https://api.rsibox.test"
+
+    restored = RSIBoxKernelProvisioner()
+    await restored.load_provisioner_info(saved)
+    assert restored.box_id == "sbx_info"
+    assert restored.remote_kernel_id == "kern-info"
+    assert restored.port == 9999
+    assert restored.workspace == "/root/work"
+    assert restored.project == "proj-a"
+    assert restored.base_url == "https://api.rsibox.test"
+
+    # Cancellation inside _delete_remote_kernel during pre_launch still closes conn & http.
+    async def _fail_pre_launch(**kwargs: Any) -> dict[str, Any]:
+        _ = kwargs
+        prov._conn = conn
+        prov._active_remote_kernel_id = "kern-info"
+        prov._created_remote_kernel = True
+        _ = prov._get_http()
+        raise RuntimeError("boom")
+
+    async def _cancel_delete(c: JupyterConnectionInfo, kid: str) -> None:
+        _ = (c, kid)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(prov, "_pre_launch", _fail_pre_launch)
+    monkeypatch.setattr(prov, "_delete_remote_kernel", _cancel_delete)
+    with pytest.raises(asyncio.CancelledError):
+        await prov.pre_launch()
+    assert fwd.closed is True
+    assert prov._conn is None
+    assert prov._http is None
+
+    # cleanup(restart=False) closes an owned RSIBoxCLI; cleanup(restart=True) keeps it open.
+    closed_count = 0
+
+    class _OwnedCLI(RSIBoxCLI):
+        async def aclose(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    owned_prov = RSIBoxKernelProvisioner()
+    owned_prov._cli = _OwnedCLI()
+    await owned_prov.cleanup(restart=True)
+    assert closed_count == 0
+    assert owned_prov._cli is not None
+    await owned_prov.cleanup(restart=False)
+    assert closed_count == 1
+    assert owned_prov._cli is None
+
+
+@pytest.mark.asyncio
+async def test_ws_sender_preserves_message_on_cancelled_error() -> None:
+    bridge = ZmqWsBridge(
+        connection_info=_bridge_conn_info(),
+        ws_url="ws://127.0.0.1:1/api/kernels/k/channels",
+        token="t" * 64,
+    )
+    msg = JupyterMessage(
+        channel="shell",
+        header={"msg_id": "m1", "msg_type": "kernel_info_request", "session": "s", "version": "5.3"},
+        parent_header={},
+        metadata={},
+        content={},
+    )
+
+    class _CancellingWS:
+        async def send(self, frame: bytes | str) -> None:
+            _ = frame
+            raise asyncio.CancelledError
+
+    # Reconnect path (`_stop_event` not set): message must be pushed back for resend.
+    await bridge._outbound.put(msg)
+    with pytest.raises(asyncio.CancelledError):
+        await bridge._ws_sender(_CancellingWS(), WS_V1_SUBPROTOCOL)  # type: ignore[arg-type]
+    assert bridge._pending_resend == [msg]
+
+    # Stop path (`_stop_event` set): cancelled send must not re-queue.
+    bridge._pending_resend.clear()
+    await bridge._outbound.put(msg)
+
+    class _StopAndCancelWS:
+        async def send(self, frame: bytes | str) -> None:
+            _ = frame
+            bridge._stop_event.set()
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await bridge._ws_sender(_StopAndCancelWS(), WS_V1_SUBPROTOCOL)  # type: ignore[arg-type]
+    assert bridge._pending_resend == []
 
 
 @pytest.mark.asyncio

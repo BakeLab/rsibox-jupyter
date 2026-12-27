@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 
+import httpx
 import pytest
 from rsibox import RsiboxAPIError, RunResult
 
@@ -63,6 +64,10 @@ class _MockSDKClient:
         self.uploaded_files: dict[tuple[str, str], tuple[bytes, int | None]] = {}
         self.downloadable_files: dict[tuple[str, str], bytes] = {}
         self.raise_on: dict[str, Exception] = {}
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
 
     def connect_sandbox_port(self, sandbox_id: str, port: int) -> _Forward:
         self.calls.append(("connect_sandbox_port", (sandbox_id, port)))
@@ -582,8 +587,71 @@ def test_start_jupyter_error_cases() -> None:
     with pytest.raises(RSIBoxCLIError) as exc_info:
         cli.start_jupyter("sbx_fail")
     assert exc_info.value.returncode == 1
+    assert "sbx_fail" in str(exc_info.value)
     assert secret not in str(exc_info.value)
     assert REDACTED in str(exc_info.value)
+
+    # 6. httpx.HTTPError is wrapped cleanly in RSIBoxCLIError
+    sdk.raise_on["list_sandboxes"] = httpx.ConnectError("network down")
+    with pytest.raises(RSIBoxCLIError, match="network down"):
+        cli.list_boxes()
+
+
+def test_start_jupyter_waits_for_starting_state_handles_https_and_closes_forward_on_error() -> None:
+    token = "0123456789abcdef" * 4
+    sdk = _MockSDKClient()
+    sdk.sandboxes["sbx_starting"] = _sample_running_sandbox("sbx_starting", state="starting")
+    sdk.wait_result = _sample_running_sandbox("sbx_starting", state="running")
+    sdk.run_result = RunResult(
+        exec_id="exec_s",
+        run_id="run_s",
+        state="done",
+        exit_code=0,
+        oom_killed=False,
+        stdout=f'RSIBOX_JUPYTER_READY {{"token":"{token}","reused":false}}\n',
+        stderr="",
+    )
+    sdk.forward.url = "https://127.0.0.1:49100"
+
+    cli = RSIBoxCLI(client=sdk)  # type: ignore[arg-type]
+    conn = cli.start_jupyter("sbx_starting")
+    assert any(name == "wait_until_running" for name, _ in sdk.calls)
+    assert conn.ws_url == "wss://127.0.0.1:49100"
+
+    # Error after forward.__enter__() closes the forward cleanly.
+    sdk.forward = _Forward()
+    sdk.forward.url = "ftp://invalid.scheme"
+    sdk.sandboxes["sbx_bad_url"] = _sample_running_sandbox("sbx_bad_url", state="running")
+    with pytest.raises(RSIBoxCLIError, match="sbx_bad_url"):
+        cli.start_jupyter("sbx_bad_url")
+    assert sdk.forward.closed is True
+
+
+def test_cli_close_ownership_and_download_path_validation(tmp_path: Path) -> None:
+    borrowed_sdk = _MockSDKClient()
+    borrowed_cli = RSIBoxCLI(client=borrowed_sdk)  # type: ignore[arg-type]
+    borrowed_cli.close()
+    assert borrowed_sdk.closed is False
+
+    created_clients: list[_MockSDKClient] = []
+
+    def _factory(**kwargs: Any) -> _MockSDKClient:
+        _ = kwargs
+        client = _MockSDKClient()
+        created_clients.append(client)
+        return client
+
+    owned_cli = RSIBoxCLI(client_factory=_factory)  # type: ignore[arg-type]
+    _ = owned_cli._get_client()
+    assert len(created_clients) == 1
+    owned_cli.close()
+    assert created_clients[0].closed is True
+
+    # Reject backslashes and NUL bytes in remote download source.
+    with pytest.raises(ValueError, match="backslashes"):
+        borrowed_cli.download_file("sbx_1", r"/root/..\..\evil.txt", tmp_path)
+    with pytest.raises(ValueError, match="NUL"):
+        borrowed_cli.download_file("sbx_1", "/root/evil\x00.txt", tmp_path)
 
 
 @pytest.mark.asyncio
@@ -743,6 +811,19 @@ def test_ipython_magics_backed_by_sdk(monkeypatch: pytest.MonkeyPatch, tmp_path:
     load_ipython_extension(DummyIPython())
     assert len(registered) == 1
     assert isinstance(registered[0], RSIBoxMagics)
+
+    # --help and bad arguments must raise ValueError, never SystemExit.
+    for bad_call in (
+        lambda: magics.rsibox_push("--help"),
+        lambda: magics.rsibox_push(""),
+        lambda: magics.rsibox_push("--unknown-flag"),
+        lambda: magics.rsibox_pull("--help"),
+        lambda: magics.rsibox_pull(""),
+        lambda: magics.rsibox_gpu("--help"),
+        lambda: magics.rsibox_gpu("--bogus"),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()
 
 
 def test_failed_download_preserves_destination_and_removes_partial(tmp_path: Path) -> None:

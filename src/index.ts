@@ -90,17 +90,27 @@ function parseConnectResponse(data: unknown): IConnectResponse {
 
 type StatusTone = 'idle' | 'attached' | 'busy' | 'error';
 
+const PENDING_STATES = new Set([
+  'requested',
+  'queued',
+  'scheduled',
+  'starting',
+  'pending',
+  'provisioning',
+  'creating'
+]);
+
+function isAttachableState(state: string): boolean {
+  const normalized = state.trim().toLowerCase();
+  return normalized === 'running' || PENDING_STATES.has(normalized);
+}
+
 function stateBadgeClass(state: string): string {
   const normalized = state.trim().toLowerCase();
   if (normalized === 'running') {
     return 'rsibox-badge rsibox-badge-running';
   }
-  if (
-    normalized === 'starting' ||
-    normalized === 'pending' ||
-    normalized === 'provisioning' ||
-    normalized === 'creating'
-  ) {
+  if (PENDING_STATES.has(normalized)) {
     return 'rsibox-badge rsibox-badge-pending';
   }
   if (
@@ -279,17 +289,26 @@ class RSIBoxSidebarWidget extends Widget {
     );
   }
 
+  private isWidgetDisposed(): boolean {
+    return this.isDisposed;
+  }
+
   async refresh(): Promise<void> {
-    if (this.busy) {
+    if (this.busy || this.isWidgetDisposed()) {
       return;
     }
     this.setBusy(true, 'Loading sandboxes…');
     try {
       const data = parseBoxesResponse(await requestAPI('rsibox/boxes'));
+      if (this.isWidgetDisposed()) {
+        return;
+      }
       this.boxes = data.boxes;
       if (
         this.attachedBoxId &&
-        !this.boxes.some(box => box.id === this.attachedBoxId)
+        !this.boxes.some(
+          box => box.id === this.attachedBoxId && isAttachableState(box.state)
+        )
       ) {
         this.attachedBoxId = null;
         this.attachedRegion = null;
@@ -298,6 +317,9 @@ class RSIBoxSidebarWidget extends Widget {
       this.setBusy(false);
       this.updateIdleStatus();
     } catch (err) {
+      if (this.isWidgetDisposed()) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.setBusy(false);
       this.setStatus('error', `Error: ${msg}`, msg);
@@ -308,7 +330,7 @@ class RSIBoxSidebarWidget extends Widget {
     boxId?: string,
     accelerator?: string
   ): Promise<void> {
-    if (this.busy) {
+    if (this.busy || this.isWidgetDisposed()) {
       return;
     }
     const label = boxId ? 'Attaching…' : 'Creating GPU box…';
@@ -326,21 +348,34 @@ class RSIBoxSidebarWidget extends Widget {
           body: JSON.stringify(body)
         })
       );
+      if (this.isWidgetDisposed()) {
+        return;
+      }
       this.attachedBoxId = res.box_id;
       this.attachedRegion = res.region ?? null;
-      this.setBusy(false);
       if (this.boxes.length > 0) {
         this.renderBoxes(this.boxes);
       }
-      this.updateIdleStatus();
       if (this.app.commands.hasCommand('notebook:create-new')) {
+        this.setStatus('busy', 'Opening notebook…');
         await this.app.serviceManager.kernelspecs.refreshSpecs();
+        if (this.isWidgetDisposed()) {
+          return;
+        }
         await this.app.commands.execute('notebook:create-new', {
           kernelName: res.kernel_name
         });
+        if (this.isWidgetDisposed()) {
+          return;
+        }
       }
+      this.setBusy(false);
+      this.updateIdleStatus();
       await this.refresh();
     } catch (err) {
+      if (this.isWidgetDisposed()) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.setBusy(false);
       this.setStatus('error', `Connect failed: ${msg}`, msg);
@@ -359,7 +394,8 @@ class RSIBoxSidebarWidget extends Widget {
     }
 
     for (const box of boxes) {
-      const isAttached = this.attachedBoxId === box.id;
+      const attachable = isAttachableState(box.state);
+      const isAttached = attachable && this.attachedBoxId === box.id;
 
       const card = document.createElement('div');
       card.className = isAttached
@@ -374,27 +410,30 @@ class RSIBoxSidebarWidget extends Widget {
       name.textContent = box.name || box.id;
       name.title = `${box.name || box.id} (${box.id})`;
 
-      const attachBtn = document.createElement('button');
-      attachBtn.type = 'button';
-      attachBtn.disabled = this.busy;
-      if (isAttached) {
-        attachBtn.className = 'rsibox-btn rsibox-btn-attached rsibox-card-action';
-        attachBtn.textContent = 'Attached ✓';
-        attachBtn.setAttribute('aria-pressed', 'true');
-        attachBtn.title =
-          'Attached — click to open a new notebook on this sandbox';
-      } else {
-        attachBtn.className = 'rsibox-btn rsibox-card-action';
-        attachBtn.textContent = 'Attach';
-        attachBtn.setAttribute('aria-pressed', 'false');
-        attachBtn.title = 'Attach to this sandbox';
-      }
-      attachBtn.addEventListener('click', () => {
-        void this.connectBox(box.id, box.gpu_label);
-      });
-
       top.appendChild(name);
-      top.appendChild(attachBtn);
+
+      if (attachable) {
+        const attachBtn = document.createElement('button');
+        attachBtn.type = 'button';
+        attachBtn.disabled = this.busy;
+        if (isAttached) {
+          attachBtn.className =
+            'rsibox-btn rsibox-btn-attached rsibox-card-action';
+          attachBtn.textContent = 'Attached ✓';
+          attachBtn.setAttribute('aria-pressed', 'true');
+          attachBtn.title =
+            'Attached — click to open a new notebook on this sandbox';
+        } else {
+          attachBtn.className = 'rsibox-btn rsibox-card-action';
+          attachBtn.textContent = 'Attach';
+          attachBtn.setAttribute('aria-pressed', 'false');
+          attachBtn.title = 'Attach to this sandbox';
+        }
+        attachBtn.addEventListener('click', () => {
+          void this.connectBox(box.id);
+        });
+        top.appendChild(attachBtn);
+      }
 
       const badges = document.createElement('div');
       badges.className = 'rsibox-badges';

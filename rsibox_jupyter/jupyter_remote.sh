@@ -49,14 +49,36 @@ mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
 
 TOKEN_FILE="$STATE_DIR/port-${PORT}.token"
+META_FILE="$STATE_DIR/port-${PORT}.meta"
 LOG_FILE="$STATE_DIR/port-${PORT}.log"
 PID_FILE="$STATE_DIR/port-${PORT}.pid"
 LOCK_FILE="$STATE_DIR/port-${PORT}.lock"
+
+TMP_TOKEN=""
+TMP_META=""
+cleanup_tmp() {
+  if [ -n "$TMP_TOKEN" ]; then
+    rm -f "$TMP_TOKEN"
+  fi
+  if [ -n "$TMP_META" ]; then
+    rm -f "$TMP_META"
+  fi
+}
+trap 'cleanup_tmp' EXIT
+trap 'cleanup_tmp; trap - HUP; kill -HUP $$' HUP
+trap 'cleanup_tmp; trap - INT; kill -INT $$' INT
+trap 'cleanup_tmp; trap - TERM; kill -TERM $$' TERM
 
 exec 9>"$LOCK_FILE"
 if command -v flock >/dev/null 2>&1; then
   flock -x 9
 fi
+
+VENV_DIR="/opt/rsibox-jupyter/venv"
+JUPYTER_SERVER_SPEC="jupyter-server>=2.14.0,<3"
+SELECTED_PYTHON=""
+RUNNING_WORKSPACE=""
+RUNNING_PYTHON=""
 
 valid_hex_token() {
   tok="$1"
@@ -71,20 +93,28 @@ check_health() {
   if command -v curl >/dev/null 2>&1; then
     code="$(
       printf 'header = "Authorization: token %s"\n' "$probe_token" |
-        curl -sS --config - --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/status" 2>/dev/null || true
+        curl -sS --noproxy '*' --config - --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/status" 2>/dev/null || true
     )"
     [ "$code" = "200" ]
     return $?
   fi
-  if command -v python3 >/dev/null 2>&1; then
-    RSIBOX_PROBE_TOKEN="$probe_token" RSIBOX_PROBE_PORT="$PORT" python3 -c '
+  probe_py=""
+  for cand in "$(command -v python3 2>/dev/null || true)" "$SELECTED_PYTHON" "$EXPLICIT_PYTHON" "$RUNNING_PYTHON" "$VENV_DIR/bin/python" "/usr/bin/python"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      probe_py="$cand"
+      break
+    fi
+  done
+  if [ -n "$probe_py" ]; then
+    RSIBOX_PROBE_TOKEN="$probe_token" RSIBOX_PROBE_PORT="$PORT" "$probe_py" -c '
 import os, sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 req = urllib.request.Request(
     "http://127.0.0.1:" + os.environ["RSIBOX_PROBE_PORT"] + "/api/status",
     headers={"Authorization": "token " + os.environ["RSIBOX_PROBE_TOKEN"]},
 )
 try:
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with opener.open(req, timeout=5) as resp:
         sys.exit(0 if resp.status == 200 else 1)
 except Exception:
     sys.exit(1)
@@ -98,7 +128,23 @@ except Exception:
 # without interrupting running kernels or GPU memory allocations.
 if [ -r "$TOKEN_FILE" ]; then
   EXISTING_TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
+  if [ -r "$META_FILE" ]; then
+    while IFS= read -r meta_line; do
+      case "$meta_line" in
+        workspace=*) RUNNING_WORKSPACE="${meta_line#workspace=}" ;;
+        python=*) RUNNING_PYTHON="${meta_line#python=}" ;;
+      esac
+    done < "$META_FILE"
+  fi
   if valid_hex_token "$EXISTING_TOKEN" && check_health "$EXISTING_TOKEN"; then
+    if [ -n "$RUNNING_WORKSPACE" ] && [ "$RUNNING_WORKSPACE" != "$WORKSPACE" ]; then
+      echo "A healthy jupyter-server is already running on port $PORT with workspace '$RUNNING_WORKSPACE' (requested '$WORKSPACE'); pass matching workspace or choose a different port" >&2
+      exit 1
+    fi
+    if [ -n "$EXPLICIT_PYTHON" ] && [ -n "$RUNNING_PYTHON" ] && [ "$RUNNING_PYTHON" != "$EXPLICIT_PYTHON" ]; then
+      echo "A healthy jupyter-server is already running on port $PORT using Python '$RUNNING_PYTHON' (requested '$EXPLICIT_PYTHON'); omit python_path to reuse it, pass '$RUNNING_PYTHON', or choose a different port" >&2
+      exit 1
+    fi
     mkdir -p "$WORKSPACE"
     printf '\nRSIBOX_JUPYTER_READY {"token":"%s","reused":true}\n' "$EXISTING_TOKEN"
     exit 0
@@ -109,9 +155,6 @@ python_ready() {
   py="$1"
   [ -x "$py" ] && "$py" -c 'import jupyter_server, ipykernel' >/dev/null 2>&1
 }
-
-VENV_DIR="/opt/rsibox-jupyter/venv"
-SELECTED_PYTHON=""
 
 find_jupyter_python() {
   if [ -n "$EXPLICIT_PYTHON" ]; then
@@ -140,10 +183,14 @@ find_jupyter_python() {
 install_pip_packages() {
   target_py="$1"
   if command -v uv >/dev/null 2>&1; then
-    uv pip install --python "$target_py" jupyter-server ipykernel >&2
+    uv pip install --python "$target_py" "$JUPYTER_SERVER_SPEC" ipykernel >&2
     return $?
   fi
-  "$target_py" -m pip install --no-cache-dir jupyter-server ipykernel >&2
+  if "$target_py" -m pip help install 2>/dev/null | grep -q -- '--break-system-packages'; then
+    "$target_py" -m pip install --break-system-packages --no-cache-dir "$JUPYTER_SERVER_SPEC" ipykernel >&2
+    return $?
+  fi
+  "$target_py" -m pip install --no-cache-dir "$JUPYTER_SERVER_SPEC" ipykernel >&2
 }
 
 if ! find_jupyter_python; then
@@ -166,14 +213,17 @@ if ! find_jupyter_python; then
   else
     echo "Installing Jupyter packages into $VENV_DIR..." >&2
     mkdir -p "$(dirname "$VENV_DIR")"
-    if command -v uv >/dev/null 2>&1; then
+    if [ -x "$VENV_DIR/bin/python" ]; then
+      install_pip_packages "$VENV_DIR/bin/python"
+    elif command -v uv >/dev/null 2>&1; then
       uv venv "$VENV_DIR" >&2
       install_pip_packages "$VENV_DIR/bin/python"
     elif command -v python3 >/dev/null 2>&1; then
       if python3 -m venv "$VENV_DIR" >&2 2>/dev/null; then
         install_pip_packages "$VENV_DIR/bin/python"
       else
-        python3 -m pip install --break-system-packages --no-cache-dir jupyter-server ipykernel >&2
+        rm -rf "$VENV_DIR"
+        install_pip_packages "$(command -v python3)"
       fi
     else
       echo "Neither uv nor python3 is installed in this Box; cannot install Jupyter" >&2
@@ -196,10 +246,13 @@ if ! valid_hex_token "$TOKEN"; then
   exit 1
 fi
 
-TMP_TOKEN="$STATE_DIR/.port-${PORT}.token.$$"
+TMP_TOKEN="$(mktemp "$STATE_DIR/.port-${PORT}.token.XXXXXX")"
 printf '%s\n' "$TOKEN" > "$TMP_TOKEN"
 chmod 600 "$TMP_TOKEN"
-mv -f "$TMP_TOKEN" "$TOKEN_FILE"
+
+TMP_META="$(mktemp "$STATE_DIR/.port-${PORT}.meta.XXXXXX")"
+printf 'workspace=%s\npython=%s\n' "$WORKSPACE" "$SELECTED_PYTHON" > "$TMP_META"
+chmod 600 "$TMP_META"
 
 mkdir -p "$WORKSPACE"
 : > "$LOG_FILE"
@@ -232,10 +285,15 @@ ATTEMPTS=0
 MAX_ATTEMPTS=60
 while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
   if check_health "$TOKEN"; then
+    mv -f "$TMP_META" "$META_FILE"
+    TMP_META=""
+    mv -f "$TMP_TOKEN" "$TOKEN_FILE"
+    TMP_TOKEN=""
     printf '\nRSIBOX_JUPYTER_READY {"token":"%s","reused":false}\n' "$TOKEN"
     exit 0
   fi
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    rm -f "$PID_FILE"
     echo "jupyter-server exited before becoming ready:" >&2
     tail -n 40 "$LOG_FILE" >&2 || true
     exit 1
@@ -244,6 +302,10 @@ while [ "$ATTEMPTS" -lt "$MAX_ATTEMPTS" ]; do
   sleep 1
 done
 
+kill "$SERVER_PID" 2>/dev/null || true
+sleep 1
+kill -9 "$SERVER_PID" 2>/dev/null || true
+rm -f "$PID_FILE"
 echo "Timed out waiting for jupyter-server on 127.0.0.1:${PORT}:" >&2
 tail -n 40 "$LOG_FILE" >&2 || true
 exit 1
