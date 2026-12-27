@@ -841,3 +841,93 @@ def test_failed_download_preserves_destination_and_removes_partial(tmp_path: Pat
         cli.download_file("sbx_1", "/data.bin", dest)
     assert dest.read_bytes() == b"original"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["data.bin"]
+
+
+def test_start_jupyter_uses_p2p_cli_forward_when_supported(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token = "0123456789abcdef" * 4
+    fake_cli = tmp_path / "rsibox"
+    env_dump = tmp_path / "env.json"
+    fake_cli.write_text(
+        "#!/bin/sh\n"
+        f'printf \'{{"argv":"%s","url":"%s","key":"%s","proj":"%s"}}\' "$*" "$RSIBOX_API_URL" "$RSIBOX_API_KEY" "$RSIBOX_PROJECT" > "{env_dump}"\n'
+        'printf \'{"box_id":"sbx_p2p","local_host":"127.0.0.1","local_port":51234,"remote_port":8888,"url":"http://127.0.0.1:51234","transport":"p2p"}\\n\'\n'
+        "trap 'exit 0' TERM INT\n"
+        "sleep 30\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+    monkeypatch.setattr("rsibox_jupyter.cli._find_rsibox_cli", lambda: str(fake_cli))
+
+    class P2PMockSDK(_MockSDKClient):
+        base_url = "https://rsibox.example"
+
+        def compute_health(self) -> dict[str, Any]:
+            return {"ok": True, "sandbox_features": ["exposed_ports", "p2p_sessions"]}
+
+    sdk = P2PMockSDK(project="ml-p2p")
+    sdk.sandboxes["sbx_p2p"] = _sample_running_sandbox("sbx_p2p", state="running")
+    sdk.run_result = RunResult(
+        exec_id="exec_p2p",
+        run_id="run_p2p",
+        state="done",
+        exit_code=0,
+        oom_killed=False,
+        stdout=f'RSIBOX_JUPYTER_READY {{"token":"{token}","reused":true}}\n',
+        stderr="",
+    )
+
+    cli = RSIBoxCLI(
+        client=sdk,  # type: ignore[arg-type]
+        base_url="https://rsibox.example",
+        api_key="rsi_secret_key",
+        project="ml-p2p",
+    )
+    conn = cli.start_jupyter("sbx_p2p", port=8888)
+    try:
+        assert conn.url == "http://127.0.0.1:51234"
+        assert conn.ws_url == "ws://127.0.0.1:51234"
+        assert ("connect_sandbox_port", ("sbx_p2p", 8888)) not in sdk.calls
+        recorded = env_dump.read_text(encoding="utf-8")
+        assert "rsi_secret_key" not in recorded.split('"url":')[0]
+        assert '"key":"rsi_secret_key"' in recorded
+        assert '"proj":"ml-p2p"' in recorded
+        assert "--expose --transport auto --json" in recorded
+    finally:
+        conn.close()
+
+
+def test_start_jupyter_falls_back_to_private_port_when_cli_is_older(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token = "abcdef0123456789" * 4
+    old_cli = tmp_path / "rsibox"
+    old_cli.write_text(
+        "#!/bin/sh\necho 'Error: unknown flag: --transport' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    old_cli.chmod(0o755)
+    monkeypatch.setattr("rsibox_jupyter.cli._find_rsibox_cli", lambda: str(old_cli))
+
+    class P2PMockSDK(_MockSDKClient):
+        def compute_health(self) -> dict[str, Any]:
+            return {"ok": True, "sandbox_features": ["p2p_sessions"]}
+
+    sdk = P2PMockSDK()
+    sdk.sandboxes["sbx_old"] = _sample_running_sandbox("sbx_old", state="running")
+    sdk.run_result = RunResult(
+        exec_id="exec_old",
+        run_id="run_old",
+        state="done",
+        exit_code=0,
+        oom_killed=False,
+        stdout=f'RSIBOX_JUPYTER_READY {{"token":"{token}","reused":true}}\n',
+        stderr="",
+    )
+
+    cli = RSIBoxCLI(client=sdk)  # type: ignore[arg-type]
+    conn = cli.start_jupyter("sbx_old", port=8888)
+    assert conn.url == "http://127.0.0.1:49100"
+    assert ("connect_sandbox_port", ("sbx_old", 8888)) in sdk.calls
+

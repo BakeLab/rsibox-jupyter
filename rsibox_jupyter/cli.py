@@ -9,13 +9,17 @@ import json
 import math
 import os
 import posixpath
+import queue
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, Protocol, Self, cast
 
 import httpx
 from rsibox import (
@@ -44,6 +48,188 @@ _PENDING_SANDBOX_STATES = frozenset({"requested", "queued", "scheduled", "creati
 _VALID_ACCELERATOR_CLASSES = frozenset({"cuda", "rocm", "xpu", "mps"})
 _VALID_SANDBOX_NETWORKS = frozenset({"gateway", "none"})
 _JUPYTER_TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
+_LOOPBACK_HTTP_URL_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})$")
+_P2P_FORWARD_START_TIMEOUT_S = 25.0
+
+
+class _PortForward(Protocol):
+    @property
+    def url(self) -> str: ...
+    def __enter__(self) -> Self: ...
+    def close(self) -> None: ...
+
+
+class _CLIUnsupportedError(RuntimeError):
+    """Raised when the local rsibox CLI binary does not support P2P port-forward flags."""
+
+
+def _find_rsibox_cli() -> str | None:
+    exe_name = "rsibox.exe" if os.name == "nt" else "rsibox"
+    sibling = Path(sys.executable).resolve().parent / exe_name
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return shutil.which("rsibox")
+
+
+class _CLISubprocessPortForward:
+    """Loopback forward backed by the bundled native Go ``rsibox box port-forward``."""
+
+    def __init__(
+        self,
+        cli_bin: str,
+        box_id: str,
+        port: int,
+        *,
+        env: Mapping[str, str],
+        secrets: Iterable[str] = (),
+        start_timeout_s: float = _P2P_FORWARD_START_TIMEOUT_S,
+    ) -> None:
+        self._cli_bin = cli_bin
+        self._box_id = box_id
+        self._port = port
+        self._env = dict(env)
+        self._secrets = tuple(s for s in secrets if s)
+        self._start_timeout_s = start_timeout_s
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._url = ""
+        self._closed = False
+        self._error: Exception | None = None
+
+    @property
+    def url(self) -> str:
+        with self._lock:
+            if not self._url or self._closed:
+                raise RuntimeError("Port forward is not open")
+            return self._url
+
+    def check(self) -> None:
+        with self._lock:
+            error = self._error
+        if error is not None:
+            raise error
+
+    def __enter__(self) -> Self:
+        cmd = [
+            self._cli_bin,
+            "box",
+            "port-forward",
+            self._box_id,
+            f"0:{self._port}",
+            "--expose",
+            "--transport",
+            "auto",
+            "--json",
+            "--connect-timeout",
+            "20s",
+        ]
+        proc = subprocess.Popen(  # noqa: S603
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self._env,
+        )
+        self._proc = proc
+        line_q: queue.Queue[str | None] = queue.Queue(maxsize=1)
+        stderr_lines: list[str] = []
+
+        def _read_stdout() -> None:
+            stdout = proc.stdout
+            if stdout is None:
+                line_q.put(None)
+                return
+            try:
+                first = stdout.readline()
+                line_q.put(first if first else None)
+                for _ in stdout:
+                    pass
+            except OSError:
+                with contextlib.suppress(queue.Full):
+                    line_q.put(None)
+
+        def _drain_stderr() -> None:
+            stderr = proc.stderr
+            if stderr is not None:
+                try:
+                    for line in stderr:
+                        if len(stderr_lines) < 32:
+                            stderr_lines.append(line.strip())
+                except OSError:
+                    pass
+            rc = proc.wait()
+            with self._lock:
+                if not self._closed and self._url and rc != 0:
+                    detail = redact_secrets(" | ".join(stderr_lines), self._secrets)
+                    self._error = RSIBoxCLIError(
+                        f"P2P port-forward exited with code {rc}"
+                        + (f": {detail}" if detail else ""),
+                        returncode=rc,
+                        secrets=self._secrets,
+                    )
+
+        threading.Thread(target=_read_stdout, name="rsibox-p2p-stdout", daemon=True).start()
+        stderr_thread = threading.Thread(
+            target=_drain_stderr, name="rsibox-p2p-stderr", daemon=True
+        )
+        stderr_thread.start()
+
+        try:
+            first_line = line_q.get(timeout=self._start_timeout_s)
+        except queue.Empty:
+            self.close()
+            raise TimeoutError("timed out waiting for rsibox P2P port-forward listener") from None
+
+        if not first_line:
+            stderr_thread.join(timeout=2.0)
+            detail = redact_secrets(" | ".join(stderr_lines), self._secrets)
+            self.close()
+            lowered = detail.lower()
+            if "unknown flag" in lowered or "unknown command" in lowered:
+                raise _CLIUnsupportedError(detail)
+            raise RSIBoxCLIError(
+                f"rsibox P2P port-forward failed to start: {detail or 'no listener output'}",
+                secrets=self._secrets,
+            )
+
+        try:
+            payload = json.loads(first_line)
+        except json.JSONDecodeError as exc:
+            self.close()
+            raise RSIBoxCLIError(f"invalid P2P port-forward JSON: {exc.msg}") from exc
+        raw_url = payload.get("url") if isinstance(payload, dict) else None
+        match = _LOOPBACK_HTTP_URL_RE.fullmatch(raw_url) if isinstance(raw_url, str) else None
+        if not match or not 1 <= int(match.group(1)) <= 65535:
+            self.close()
+            raise RSIBoxCLIError(f"invalid P2P port-forward loopback URL: {raw_url!r}")
+        with self._lock:
+            self._url = str(raw_url)
+        return self
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            proc = self._proc
+            self._proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=1.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(Authorization\s*:\s*(?:token|Bearer)\s+)([^\s'\"\\,;]+)", re.IGNORECASE),
@@ -526,7 +712,9 @@ class JupyterConnectionInfo:
     url: str
     ws_url: str
     token: str = field(repr=False)
-    _forward: SandboxPortConnection | None = field(default=None, repr=False, compare=False)
+    _forward: _PortForward | SandboxPortConnection | None = field(
+        default=None, repr=False, compare=False
+    )
     port: int = DEFAULT_JUPYTER_PORT
     region: str | None = None
     workspace: str = DEFAULT_JUPYTER_WORKSPACE
@@ -936,6 +1124,53 @@ class RSIBoxCLI:
         ) as exc:
             raise self._wrap_error(exc) from exc
 
+    def _gateway_supports_p2p(self, client: RsiboxClient) -> bool:
+        health_fn = getattr(client, "compute_health", None)
+        if not callable(health_fn):
+            return False
+        try:
+            health = health_fn()
+        except Exception:
+            return False
+        features = health.get("sandbox_features") if isinstance(health, Mapping) else None
+        return isinstance(features, Sequence) and "p2p_sessions" in features
+
+    def _open_jupyter_forward(
+        self, client: RsiboxClient, box_id: str, port: int
+    ) -> _PortForward | SandboxPortConnection:
+        cli_bin = _find_rsibox_cli() if self._gateway_supports_p2p(client) else None
+        if cli_bin:
+            env = os.environ.copy()
+            base_url = (self.base_url or getattr(client, "base_url", None) or "").strip()
+            project = (self.project or getattr(client, "project", None) or "").strip()
+            if base_url:
+                env["RSIBOX_API_URL"] = base_url
+            if project:
+                env["RSIBOX_PROJECT"] = project
+            if self._api_key:
+                env["RSIBOX_API_KEY"] = self._api_key
+            p2p_fwd = _CLISubprocessPortForward(
+                cli_bin,
+                box_id,
+                port,
+                env=env,
+                secrets=(self._api_key,) if self._api_key else (),
+            )
+            try:
+                p2p_fwd.__enter__()
+                return p2p_fwd
+            except (_CLIUnsupportedError, FileNotFoundError, PermissionError):
+                with contextlib.suppress(Exception):
+                    p2p_fwd.close()
+        forward = client.connect_sandbox_port(box_id, port)
+        try:
+            forward.__enter__()
+            return forward
+        except BaseException:
+            with contextlib.suppress(Exception):
+                forward.close()
+            raise
+
     def start_jupyter(
         self,
         box_id: str | None = None,
@@ -1027,9 +1262,8 @@ class RSIBoxCLI:
                 no_install=no_install,
                 python_path=effective_python,
             )
-            forward = client.connect_sandbox_port(resolved_id, effective_port)
+            forward = self._open_jupyter_forward(client, resolved_id, effective_port)
             try:
-                forward.__enter__()
                 base_url = forward.url
                 ws_url = _http_to_ws_url(base_url)
                 region_val = box.get("region")
