@@ -1983,22 +1983,22 @@ wheels = [
 
 [[package]]
 name = "rsibox"
-version = "1.6.0"
+version = "1.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx", extra = ["http2"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/49/6c/9a960ed36acc4cc5850f44830f88e5bb09cfc93d19152567d2fc15d2d3d5/rsibox-1.6.0.tar.gz", hash = "sha256:52808340ffb474f313647d6b10b9f59c9e808c4fb0c94efee170d3f2479ca1e7", size = 74837, upload-time = "2026-12-25T14:40:44.849Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/47/63/f84b8d640547aebf92a1b435ca852780c097dbf184683a94ddaadca1c7e6/rsibox-1.7.0.tar.gz", hash = "sha256:10f5dd2401dd9adb98c4d28494ed26a53a1f0969cf4c593eee06f2f36769dd6c", size = 79290, upload-time = "2026-12-28T08:12:32.409Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ca/29/2f3d48685c3b92418139952f4d8ba99bcfa790c3c7f93f3767d87631c104/rsibox-1.6.0-py3-none-macosx_13_0_universal2.whl", hash = "sha256:eae0a14c46c7d937482738a262bba75bc89620a6b9584724038c72f78c790caa", size = 7725029, upload-time = "2026-12-25T14:40:29.892Z" },
-    { url = "https://files.pythonhosted.org/packages/44/cf/f0e87babcef730a65c381b0e3b84d9ffa11ff9d3f89ba527b8c6796c53b4/rsibox-1.6.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:0159455c70595c6b750582628fcb783378f0c398190aa30fbcc9fddd2a9ff515", size = 3588641, upload-time = "2026-12-25T14:40:36.579Z" },
-    { url = "https://files.pythonhosted.org/packages/a8/52/74f8a47f42a5e406af3adf5d07a9b70fb087ab7bb267a6adcee4af0170b5/rsibox-1.6.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.musllinux_1_1_x86_64.whl", hash = "sha256:d61d3beee34535dd119211810fcf068a14da76dc648a38126769dba3d516e730", size = 3996258, upload-time = "2026-12-25T14:40:40.139Z" },
-    { url = "https://files.pythonhosted.org/packages/d2/b9/82651412435758e8aac1d5ffb73ef53a43aef7e8026f565216caa03e552b/rsibox-1.6.0-py3-none-win_amd64.whl", hash = "sha256:101854f99ac725739a4c7346a93ba41d2a2f69e92452ae497e72acfdd67e967a", size = 4100728, upload-time = "2026-12-25T14:40:43.441Z" },
+    { url = "https://files.pythonhosted.org/packages/05/44/def1e776065a4fe81013588d5fcdcbbdfcd3ec6a5ebe3978058093bdb490/rsibox-1.7.0-py3-none-macosx_13_0_universal2.whl", hash = "sha256:75d8b018b76534dd0352d1d80033b5415039be7d6d111571030befb8eae0cd1d", size = 11039794, upload-time = "2026-12-28T08:12:23.012Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/4c/3b19b5f3f3824b3c3e10747cf70ae44bb6930c2dbf5af5874e391010d738/rsibox-1.7.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:4a4762c759e2a2922401fce05bd9201baa164969610c73a1603235391dd5843f", size = 5088948, upload-time = "2026-12-28T08:12:26.089Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/be/5664094ce5d48f9c26ce003c1c216f02e09c8f9163638a395bfbf315c65c/rsibox-1.7.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.musllinux_1_1_x86_64.whl", hash = "sha256:1bc5e79edb3fcb6e3e5a13b922980bfc574b3ed326dd54ded450a8abadc64fcb", size = 5676649, upload-time = "2026-12-28T08:12:28.453Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/7c/d57e68db6e36cfbab45dbd3e02f98ad7d12aad43a5d8ca18b0a6cf5e9d2c/rsibox-1.7.0-py3-none-win_amd64.whl", hash = "sha256:b8fd08b78219e5b38a70ca0ac5dde036794d737188be14eb2a78cf54797dd125", size = 5780850, upload-time = "2026-12-28T08:12:30.99Z" },
 ]
 
 [[package]]
 name = "rsibox-jupyter"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -2033,7 +2033,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "pyzmq", specifier = ">=26.0.0" },
-    { name = "rsibox", specifier = ">=1.5.0,<2" },
+    { name = "rsibox", specifier = ">=1.7.0,<2" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.15.0" },
     { name = "traitlets", specifier = ">=5.14.0" },
     { name = "websockets", specifier = ">=13.0" },
