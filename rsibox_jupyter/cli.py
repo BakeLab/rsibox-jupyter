@@ -1124,21 +1124,31 @@ class RSIBoxCLI:
         ) as exc:
             raise self._wrap_error(exc) from exc
 
-    def _gateway_supports_p2p(self, client: RsiboxClient) -> bool:
+    def _gateway_features(self, client: RsiboxClient) -> frozenset[str]:
         health_fn = getattr(client, "compute_health", None)
         if not callable(health_fn):
-            return False
+            return frozenset()
         try:
             health = health_fn()
         except Exception:
-            return False
+            return frozenset()
         features = health.get("sandbox_features") if isinstance(health, Mapping) else None
-        return isinstance(features, Sequence) and "p2p_sessions" in features
+        if not isinstance(features, Sequence) or isinstance(features, (str, bytes)):
+            return frozenset()
+        return frozenset(str(item) for item in features if isinstance(item, str))
 
     def _open_jupyter_forward(
-        self, client: RsiboxClient, box_id: str, port: int
+        self,
+        client: RsiboxClient,
+        box_id: str,
+        port: int,
+        *,
+        gateway_features: frozenset[str] | None = None,
     ) -> _PortForward | SandboxPortConnection:
-        cli_bin = _find_rsibox_cli() if self._gateway_supports_p2p(client) else None
+        features = (
+            self._gateway_features(client) if gateway_features is None else gateway_features
+        )
+        cli_bin = _find_rsibox_cli() if "p2p_sessions" in features else None
         if cli_bin:
             env = os.environ.copy()
             base_url = (self.base_url or getattr(client, "base_url", None) or "").strip()
@@ -1224,6 +1234,11 @@ class RSIBoxCLI:
                 spec["accelerator"] = accel_req
 
         client = self._get_client()
+        gateway_features = self._gateway_features(client)
+        if spec is not None and "exposed_ports" in gateway_features:
+            spec["exposed_ports"] = [
+                {"port": effective_port, "name": "jupyter", "protocol": "http"}
+            ]
         resolved_id: str | None = box_id
         try:
             if spec is not None:
@@ -1262,7 +1277,9 @@ class RSIBoxCLI:
                 no_install=no_install,
                 python_path=effective_python,
             )
-            forward = self._open_jupyter_forward(client, resolved_id, effective_port)
+            forward = self._open_jupyter_forward(
+                client, resolved_id, effective_port, gateway_features=gateway_features
+            )
             try:
                 base_url = forward.url
                 ws_url = _http_to_ws_url(base_url)
