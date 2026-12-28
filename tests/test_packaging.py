@@ -47,7 +47,7 @@ def test_pyproject_metadata_python311_and_rsibox_sdk_dep() -> None:
     assert "websockets" in dep_names
 
     assert all(" @ " not in dep for dep in project["dependencies"])
-    assert "rsibox>=1.5.0,<2" in project["dependencies"]
+    assert "rsibox>=1.7.0,<2" in project["dependencies"]
 
     provisioners = project["entry-points"]["jupyter_client.kernel_provisioners"]
     assert (

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rsibox-jupyter"
-version = "0.1.0"
+version = "0.2.0"
 description = "Official Jupyter ecosystem extension (KernelProvisionerBase + JupyterLab 4) for RSIBox GPU sandboxes"
 readme = "README.md"
 license = "Apache-2.0 AND MIT"
@@ -45,7 +45,7 @@ dependencies = [
     "jupyter-client>=8.6.0",
     "jupyter-server>=2.14.0,<3",
     "pyzmq>=26.0.0",
-    "rsibox>=1.5.0,<2",
+    "rsibox>=1.7.0,<2",
     "traitlets>=5.14.0",
     "websockets>=13.0",
 ]
