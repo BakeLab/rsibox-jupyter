@@ -165,7 +165,7 @@ class _CLISubprocessPortForward:
                 if not self._closed and self._url and rc != 0:
                     detail = redact_secrets(" | ".join(stderr_lines), self._secrets)
                     self._error = RSIBoxCLIError(
-                        f"P2P port-forward exited with code {rc}"
+                        f"Sandbox connection closed unexpectedly (exit code {rc})"
                         + (f": {detail}" if detail else ""),
                         returncode=rc,
                         secrets=self._secrets,
@@ -181,7 +181,7 @@ class _CLISubprocessPortForward:
             first_line = line_q.get(timeout=self._start_timeout_s)
         except queue.Empty:
             self.close()
-            raise TimeoutError("timed out waiting for rsibox P2P port-forward listener") from None
+            raise TimeoutError("Timed out connecting to sandbox") from None
 
         if not first_line:
             stderr_thread.join(timeout=2.0)
@@ -191,7 +191,7 @@ class _CLISubprocessPortForward:
             if "unknown flag" in lowered or "unknown command" in lowered:
                 raise _CLIUnsupportedError(detail)
             raise RSIBoxCLIError(
-                f"rsibox P2P port-forward failed to start: {detail or 'no listener output'}",
+                f"Failed to connect to sandbox: {detail or 'connection closed before ready'}",
                 secrets=self._secrets,
             )
 
@@ -199,12 +199,12 @@ class _CLISubprocessPortForward:
             payload = json.loads(first_line)
         except json.JSONDecodeError as exc:
             self.close()
-            raise RSIBoxCLIError(f"invalid P2P port-forward JSON: {exc.msg}") from exc
+            raise RSIBoxCLIError(f"Unexpected sandbox connection response: {exc.msg}") from exc
         raw_url = payload.get("url") if isinstance(payload, dict) else None
         match = _LOOPBACK_HTTP_URL_RE.fullmatch(raw_url) if isinstance(raw_url, str) else None
         if not match or not 1 <= int(match.group(1)) <= 65535:
             self.close()
-            raise RSIBoxCLIError(f"invalid P2P port-forward loopback URL: {raw_url!r}")
+            raise RSIBoxCLIError(f"Invalid sandbox connection endpoint: {raw_url!r}")
         with self._lock:
             self._url = str(raw_url)
         return self
@@ -1124,21 +1124,31 @@ class RSIBoxCLI:
         ) as exc:
             raise self._wrap_error(exc) from exc
 
-    def _gateway_supports_p2p(self, client: RsiboxClient) -> bool:
+    def _gateway_features(self, client: RsiboxClient) -> frozenset[str]:
         health_fn = getattr(client, "compute_health", None)
         if not callable(health_fn):
-            return False
+            return frozenset()
         try:
             health = health_fn()
         except Exception:
-            return False
+            return frozenset()
         features = health.get("sandbox_features") if isinstance(health, Mapping) else None
-        return isinstance(features, Sequence) and "p2p_sessions" in features
+        if not isinstance(features, Sequence) or isinstance(features, (str, bytes)):
+            return frozenset()
+        return frozenset(str(item) for item in features if isinstance(item, str))
 
     def _open_jupyter_forward(
-        self, client: RsiboxClient, box_id: str, port: int
+        self,
+        client: RsiboxClient,
+        box_id: str,
+        port: int,
+        *,
+        gateway_features: frozenset[str] | None = None,
     ) -> _PortForward | SandboxPortConnection:
-        cli_bin = _find_rsibox_cli() if self._gateway_supports_p2p(client) else None
+        features = (
+            self._gateway_features(client) if gateway_features is None else gateway_features
+        )
+        cli_bin = _find_rsibox_cli() if "p2p_sessions" in features else None
         if cli_bin:
             env = os.environ.copy()
             base_url = (self.base_url or getattr(client, "base_url", None) or "").strip()
@@ -1224,6 +1234,11 @@ class RSIBoxCLI:
                 spec["accelerator"] = accel_req
 
         client = self._get_client()
+        gateway_features = self._gateway_features(client)
+        if spec is not None and "exposed_ports" in gateway_features:
+            spec["exposed_ports"] = [
+                {"port": effective_port, "name": "jupyter", "protocol": "http"}
+            ]
         resolved_id: str | None = box_id
         try:
             if spec is not None:
@@ -1262,7 +1277,9 @@ class RSIBoxCLI:
                 no_install=no_install,
                 python_path=effective_python,
             )
-            forward = self._open_jupyter_forward(client, resolved_id, effective_port)
+            forward = self._open_jupyter_forward(
+                client, resolved_id, effective_port, gateway_features=gateway_features
+            )
             try:
                 base_url = forward.url
                 ws_url = _http_to_ws_url(base_url)
