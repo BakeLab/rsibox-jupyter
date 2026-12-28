@@ -165,7 +165,7 @@ class _CLISubprocessPortForward:
                 if not self._closed and self._url and rc != 0:
                     detail = redact_secrets(" | ".join(stderr_lines), self._secrets)
                     self._error = RSIBoxCLIError(
-                        f"P2P port-forward exited with code {rc}"
+                        f"Sandbox connection closed unexpectedly (exit code {rc})"
                         + (f": {detail}" if detail else ""),
                         returncode=rc,
                         secrets=self._secrets,
@@ -181,7 +181,7 @@ class _CLISubprocessPortForward:
             first_line = line_q.get(timeout=self._start_timeout_s)
         except queue.Empty:
             self.close()
-            raise TimeoutError("timed out waiting for rsibox P2P port-forward listener") from None
+            raise TimeoutError("Timed out connecting to sandbox") from None
 
         if not first_line:
             stderr_thread.join(timeout=2.0)
@@ -191,7 +191,7 @@ class _CLISubprocessPortForward:
             if "unknown flag" in lowered or "unknown command" in lowered:
                 raise _CLIUnsupportedError(detail)
             raise RSIBoxCLIError(
-                f"rsibox P2P port-forward failed to start: {detail or 'no listener output'}",
+                f"Failed to connect to sandbox: {detail or 'connection closed before ready'}",
                 secrets=self._secrets,
             )
 
@@ -199,12 +199,12 @@ class _CLISubprocessPortForward:
             payload = json.loads(first_line)
         except json.JSONDecodeError as exc:
             self.close()
-            raise RSIBoxCLIError(f"invalid P2P port-forward JSON: {exc.msg}") from exc
+            raise RSIBoxCLIError(f"Unexpected sandbox connection response: {exc.msg}") from exc
         raw_url = payload.get("url") if isinstance(payload, dict) else None
         match = _LOOPBACK_HTTP_URL_RE.fullmatch(raw_url) if isinstance(raw_url, str) else None
         if not match or not 1 <= int(match.group(1)) <= 65535:
             self.close()
-            raise RSIBoxCLIError(f"invalid P2P port-forward loopback URL: {raw_url!r}")
+            raise RSIBoxCLIError(f"Invalid sandbox connection endpoint: {raw_url!r}")
         with self._lock:
             self._url = str(raw_url)
         return self
